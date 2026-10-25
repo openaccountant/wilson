@@ -2,11 +2,12 @@
 /**
  * Start a THROWAWAY Wilson dashboard for agents (breaker, pathrunner, /prove) and the verify gate.
  *
- *   bun run sandbox:up [--auth] [--empty] [--port N] [--name NAME]
+ *   bun run sandbox:up [--auth] [--empty | --seed demo] [--port N] [--name NAME]
  *   bun run sandbox:down [--name NAME]
  *
  * Creates HOME=/private/tmp/claude-501/wilson-sandbox/<name>, seeds it with scripts/webmcp-live-seed.ts (obviously fake
- * rows) unless --empty (a fresh install: no profile, no data, for the first-timer agent), optionally turns auth on with demo-only users (scripts/sandbox/users.ts), starts the dashboard on a free port
+ * rows), or with the demo story (scripts/sandbox/demo-seed.ts) when --seed demo, unless --empty (a fresh install: no
+ * profile, no data, for the first-timer agent), optionally turns auth on with demo-only users (scripts/sandbox/users.ts), starts the dashboard on a free port
  * with the keychain shim first on PATH, waits until it answers, and writes <home>/sandbox.json:
  *   { name, home, port, base, pid, auth, users?, log }
  * Your real ~/.openaccountant and login keychain are never touched: the seed guard refuses any HOME outside
@@ -27,6 +28,8 @@ if (!/^[\w-]+$/.test(name)) throw new Error(`bad --name ${name}`);
 const home = join(ROOT, name);
 const auth = flag('auth');
 const empty = flag('empty');
+const seed = opt('seed') ?? 'webmcp';
+if (seed !== 'webmcp' && seed !== 'demo') throw new Error(`bad --seed ${seed} (webmcp | demo)`);
 
 async function freePort(): Promise<number> {
   const s = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
@@ -53,7 +56,7 @@ const run = (script: string) => {
 mkdirSync(shimDir, { recursive: true });
 writeFileSync(join(shimDir, 'security'), '#!/bin/sh\nexit 44\n');
 chmodSync(join(shimDir, 'security'), 0o755);
-if (!empty) run('scripts/webmcp-live-seed.ts');
+if (!empty) run(seed === 'demo' ? 'scripts/sandbox/demo-seed.ts' : 'scripts/webmcp-live-seed.ts');
 if (auth) run('scripts/sandbox/enable-auth.ts');
 
 const port = Number(opt('port') ?? (await freePort()));
@@ -76,7 +79,7 @@ for (;;) {
   await Bun.sleep(250);
 }
 
-const info = { name, home, port, base, pid: proc.pid, auth, empty, users: auth ? SANDBOX_USERS : undefined, log };
+const info = { name, home, port, base, pid: proc.pid, auth, empty, seed: empty ? null : seed, users: auth ? SANDBOX_USERS : undefined, log };
 writeFileSync(join(home, 'sandbox.json'), JSON.stringify(info, null, 2));
 console.log(JSON.stringify(info, null, 2));
 process.exit(0);

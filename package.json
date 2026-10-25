@@ -32,6 +32,8 @@
     "test:coverage": "bun test --coverage",
     "sandbox:up": "bun run scripts/sandbox/up.ts",
     "sandbox:down": "bun run scripts/sandbox/down.ts",
+    "demo:up": "bun run scripts/sandbox/demo-up.ts",
+    "demo:down": "bun run scripts/sandbox/demo-down.ts",
     "verify": "bun run scripts/verify/run.ts",
     "e2e": "node e2e/critical-paths.mjs"
   },
