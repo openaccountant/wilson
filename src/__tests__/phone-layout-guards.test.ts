@@ -88,4 +88,14 @@ describe('phone layout source guards (#180)', () => {
     // The Transactions count group is flex-1 beside the Import button, so the count text never wraps it.
     expect(read('tabs/TransactionsTab.tsx')).toContain('min-w-0 max-sm:flex-1');
   });
+
+  test('the heatmap keeps today in view after a resize; Accounts totals stack on phone (demo walkthrough 2026-10-25)', () => {
+    // Opened at desktop width and then narrowed, it showed the oldest, empty months: it re-pins to the newest week
+    // on every resize unless the person scrolled back themselves.
+    const heatmap = read('components/SpendingHeatmap.tsx');
+    expect(heatmap).toContain('new ResizeObserver');
+    expect(heatmap).toMatch(/if \(pinnedToEnd\.current\) scrollToNewest\(\)/);
+    // Three money cards side by side clipped "$13,129.46" at 390 px.
+    expect(read('tabs/AccountsTab.tsx')).toContain('grid grid-cols-1 sm:grid-cols-3');
+  });
 });

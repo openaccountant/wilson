@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useApi } from '@/hooks/useApi';
 import { useAppState } from '@/state';
 import { OfflineUnavailable } from '@/components/OfflineUnavailable';
@@ -74,17 +74,35 @@ export function SpendingHeatmap({ onDayClick }: SpendingHeatmapProps) {
   // left-edge fade while older weeks are hidden. A no-op when the grid fits.
   const scrollRef = useRef<HTMLDivElement>(null);
   const [scrolledAway, setScrolledAway] = useState(false);
+  // Stays on the newest week until the person scrolls back themselves, so a later resize (a desktop window narrowed
+  // to phone width, a rotated phone) keeps today in view instead of the oldest, often empty, months.
+  const pinnedToEnd = useRef(true);
   const syncFade = useCallback(() => {
     const el = scrollRef.current;
-    if (el) setScrolledAway(el.scrollLeft > 0);
+    if (!el) return;
+    setScrolledAway(el.scrollLeft > 0);
+    pinnedToEnd.current = el.scrollLeft + el.clientWidth >= el.scrollWidth - 1;
   }, []);
-  const loadingAny = loadingDaily || loadingStreak || loadingCoverage;
-  useLayoutEffect(() => {
+  const scrollToNewest = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
     el.scrollLeft = el.scrollWidth - el.clientWidth;
     syncFade();
-  }, [grid, loadingAny, syncFade]);
+  }, [syncFade]);
+  const loadingAny = loadingDaily || loadingStreak || loadingCoverage;
+  useLayoutEffect(() => {
+    pinnedToEnd.current = true;
+    scrollToNewest();
+  }, [grid, loadingAny, scrollToNewest]);
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (pinnedToEnd.current) scrollToNewest();
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [scrollToNewest, loadingAny]);
 
   if ((offlineDaily && !dailyData) || (offlineStreak && !streakData)) {
     // Mirror unavailable or never seeded — say so rather than an all-zero grid.
