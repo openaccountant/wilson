@@ -287,6 +287,14 @@ describe('requestedBy (server-derived)', () => {
     expect(toOperationView(chat, { sessionGeneration: 'dashboard-chat' }).requestedBy.kind).toBe('chat');
   });
 
+  test('a chat operation\'s card gets its arguments; other sources do not (they show summary and before/after)', () => {
+    const args = JSON.stringify({ category: 'Dining', monthlyLimit: 300 });
+    const chat = { ...baseOp, source: 'chat', args_json: args, session_generation: 'dashboard-chat' } as unknown as McpOperation;
+    const tab = { ...baseOp, source: 'webmcp', args_json: args, session_generation: 'x' } as unknown as McpOperation;
+    expect(toOperationView(chat, { sessionGeneration: null }).args_json).toBe(args);
+    expect(toOperationView(tab, { sessionGeneration: 'x' }).args_json).toBeNull();
+  });
+
   test('the view never carries the session id or grant id', () => {
     const op = { ...baseOp, source: 'webmcp', session_generation: 'secret-session' } as unknown as McpOperation;
     const raw = JSON.stringify(toOperationView(op, { sessionGeneration: 'secret-session' }));

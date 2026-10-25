@@ -301,7 +301,7 @@ const CredentialsBody = z.object({
 });
 const AuthConfigBody = z.object({ auth_enabled: z.boolean().optional() });
 const ProfileSwitchBody = z.object({ name: z.string().optional() });
-const ChatSessionBody = z.object({ sessionId: z.string().nullable().optional() });
+const ChatSessionBody = z.object({ sessionId: z.string().nullable().optional(), newSession: z.boolean().optional() });
 
 async function readJsonBody(req: Request): Promise<unknown> {
   try {
@@ -1227,7 +1227,7 @@ export async function startDashboardServer(db: Database, preferredPort?: number,
         }
 
         if (path === '/api/chat' && req.method === 'POST') {
-          const body = await jsonBody<{ query?: string; sessionId?: string; mentions?: unknown; localHandoff?: unknown }>(req);
+          const body = await jsonBody<{ query?: string; sessionId?: string; newSession?: boolean; mentions?: unknown; localHandoff?: unknown }>(req);
           // The body was read and auth re-checked centrally (readBodyThenRecheck).
           if (!body.query) {
             return Response.json({ error: 'query is required' }, { status: 400, headers });
@@ -1269,6 +1269,7 @@ export async function startDashboardServer(db: Database, preferredPort?: number,
           const result = await handleChatMessage(body.query, body.sessionId, (contextBlock + handoffBlock) || undefined, {
             user: authEnabled && currentUser ? { id: currentUser.id, role: currentUser.role } : null,
             db: activeDb,
+            newSession: body.newSession === true,
           });
           if (result.stale) return profileChanged();
           // One chat run at a time (chat.ts activeChatRun): a concurrent

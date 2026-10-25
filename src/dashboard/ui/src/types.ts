@@ -260,6 +260,8 @@ export interface Mention {
 export interface ChatRequest {
   query: string;
   sessionId?: string;
+  /** The tab shows an empty conversation (first message, or "+ New Chat"): the server starts a new one too. */
+  newSession?: true;
   mentions?: Mention[];
   /**
    * On-device browser-subagent notes for the server agent (specs/browser-subagent.md

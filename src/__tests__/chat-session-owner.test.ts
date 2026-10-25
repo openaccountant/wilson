@@ -242,6 +242,24 @@ describe('chat sessions belong to the user who started them (auth on)', () => {
     expect(second.prompt).toContain('ANON-Q1');
   });
 
+  test('newSession (the Chat tab\'s empty view, "+ New Chat"): a new session with no earlier turns in the prompt', async () => {
+    for (const authOff of [true, false]) {
+      if (authOff) disableAuth(db);
+      else enableAuth(db);
+      const token = authOff ? '' : adminToken;
+      const first = await ask(token, `OLD-TURN-${authOff} budget is 250`);
+      agentPrompts.length = 0;
+      const res = await call('/api/chat', token, 'POST', { query: 'NEW-CHAT-Q1 what is my budget?', newSession: true });
+      expect(res.status).toBe(200);
+      const sid = ((await res.json()) as { sessionId: string }).sessionId;
+      expect(sid).not.toBe(first.sid);
+      expect(agentPrompts.join('\n')).not.toContain(`OLD-TURN-${authOff}`);
+      // The new session then carries on like any other.
+      const next = await ask(token, 'NEW-CHAT-Q2 and now?', sid);
+      expect(next.prompt).toContain('NEW-CHAT-Q1');
+    }
+  });
+
   test('auth off: unchanged — any session is listed and appendable', async () => {
     disableAuth(db);
     const sid = ((await (await call('/api/chat/local', null, 'POST', { query: 'q1', answer: 'a1' })).json()) as { sessionId: string }).sessionId;

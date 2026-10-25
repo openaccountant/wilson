@@ -132,9 +132,10 @@ export class InMemoryChatHistory {
   }
 
   /**
-   * Start a new session owned by a dashboard user (auth on), created lazily on the next message like the first one.
+   * Start a new session, created lazily on the next message like the first one. `ownerUserId` is the dashboard user
+   * who owns it (auth on), or null (auth off).
    */
-  startSession(ownerUserId: number): void {
+  startSession(ownerUserId: number | null): void {
     this.sessionId = null;
     this.sessionTitled = false;
     this.sessionOwner = ownerUserId;

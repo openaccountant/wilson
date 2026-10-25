@@ -26,7 +26,8 @@ const MENTION = { type: 'category' as const, id: 3, label: 'Dining' };
 
 describe('buildChatRequest', () => {
   test('plain request: query only, session id when known', () => {
-    expect(buildChatRequest('hi', null, [], { ok: false })).toEqual({ query: 'hi' });
+    // No session yet: the tab shows an empty conversation, so it asks the server for a new one.
+    expect(buildChatRequest('hi', null, [], { ok: false })).toEqual({ query: 'hi', newSession: true });
     expect(buildChatRequest('hi', 's1', [], { ok: false })).toEqual({ query: 'hi', sessionId: 's1' });
   });
 

@@ -681,7 +681,9 @@ export function initChatSession(db: Database): void {
 
 /**
  * Handle a chat message from the dashboard UI.
- * If sessionId is provided, messages are appended to that session.
+ * If sessionId is provided, messages are appended to that session. Without one, the turn continues the current
+ * conversation, unless `newSession` says the caller shows an empty one (the Chat tab's first message or "+ New Chat"):
+ * then it starts a new session with no earlier turns in the model's prompt.
  * Returns the agent's response text.
  *
  * Slash commands are expanded first (chat-commands.ts); help, usage errors
@@ -690,7 +692,7 @@ export function initChatSession(db: Database): void {
  * query — runQuery only takes a string, and this keeps the ids in history.
  */
 export async function handleChatMessage(
-  query: string, sessionId?: string, contextBlock?: string, options: { user?: ChatUser | null; db?: Database } = {}
+  query: string, sessionId?: string, contextBlock?: string, options: { user?: ChatUser | null; db?: Database; newSession?: boolean } = {}
 ): Promise<{ answer: string; sessionId: string | null; busy?: true; stale?: true; failed?: true; agentAccessOff?: true }> {
   const user = options.user ?? null;
   // The runner and the agent tools are bound to the CURRENT profile's db (initChatSession). A caller that
@@ -779,6 +781,8 @@ export async function handleChatMessage(
   if (sessionId) {
     chatHistory.setSessionId(sessionId);
     logger.debug(`Dashboard chat: switched to session ${sessionId}`);
+  } else if (options.newSession) {
+    chatHistory.startSession(user?.id ?? null);
   } else if (user && !callerSessionId(undefined, user)) {
     // No session named and the current one is another user's: this user's turn starts a session of their own.
     chatHistory.startSession(user.id);
