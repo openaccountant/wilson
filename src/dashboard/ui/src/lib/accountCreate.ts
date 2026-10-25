@@ -98,3 +98,21 @@ export function accountsListState(accounts: readonly unknown[] | null, offline: 
   if (accounts === null) return offline ? 'offline' : 'error';
   return accounts.length > 0 ? 'list' : 'empty';
 }
+
+/** The three Accounts stat cards. A null value is "unknown" (the load failed), drawn as a dash, never as $0. */
+export interface NetWorthCards {
+  totalAssets: number | null;
+  totalLiabilities: number | null;
+  netWorth: number | null;
+}
+
+/**
+ * What the stat cards can honestly show. A failed GET /api/net-worth leaves `netWorth` null: showing $0 would claim
+ * the household is worth nothing (NN-09). Like accountsListState, a refetch that fails after a good load keeps it.
+ */
+export function netWorthCards(
+  netWorth: { totalAssets: number; totalLiabilities: number; netWorth: number } | null,
+): NetWorthCards {
+  if (!netWorth) return { totalAssets: null, totalLiabilities: null, netWorth: null };
+  return { totalAssets: netWorth.totalAssets, totalLiabilities: netWorth.totalLiabilities, netWorth: netWorth.netWorth };
+}

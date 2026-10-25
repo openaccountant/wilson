@@ -7,6 +7,7 @@ import {
   addAccountEntry,
   newAccountBody,
   newAccountError,
+  netWorthCards,
 } from '../dashboard/ui/src/lib/accountCreate';
 import { ACCOUNT_NAME_MAX as SERVER_NAME_MAX } from '../dashboard/api.js';
 import { ACCOUNT_SUBTYPES } from '../tools/net-worth/account-types.js';
@@ -70,5 +71,19 @@ describe('accountsListState (NN-09)', () => {
     expect(accountsListState([{ id: 1 }], false)).toBe('list');
     // A failed refetch keeps the last good list (useApi keeps stale data).
     expect(accountsListState([{ id: 1 }], true)).toBe('list');
+  });
+});
+
+describe('netWorthCards (NN-09)', () => {
+  test('a failed /api/net-worth is unknown on every card, never $0', () => {
+    expect(netWorthCards(null)).toEqual({ totalAssets: null, totalLiabilities: null, netWorth: null });
+  });
+  test('a loaded response is shown as is, a real zero included', () => {
+    expect(netWorthCards({ totalAssets: 1200.5, totalLiabilities: 300, netWorth: 900.5 })).toEqual({
+      totalAssets: 1200.5,
+      totalLiabilities: 300,
+      netWorth: 900.5,
+    });
+    expect(netWorthCards({ totalAssets: 0, totalLiabilities: 0, netWorth: 0 }).netWorth).toBe(0);
   });
 });

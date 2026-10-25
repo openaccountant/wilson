@@ -16,7 +16,7 @@ import { Dialog } from '@/components/Dialog';
 import { NewAccountForm } from '@/components/NewAccountForm';
 import { formatDate, money, moneyCompact } from '@/format';
 import { OfflineUnavailable } from '@/components/OfflineUnavailable';
-import { accountsListState, addAccountEntry } from '@/lib/accountCreate';
+import { accountsListState, addAccountEntry, netWorthCards } from '@/lib/accountCreate';
 import type { WriteAuthStatus } from '@/lib/transactionEditing';
 import { invalidateMentionSources } from '@/hooks/useMentionSources';
 import type { Account, NetWorthResponse, NetWorthTrendPoint } from '@/types';
@@ -34,18 +34,25 @@ function StatCard({
   color,
 }: {
   label: string;
-  value: number;
+  value: number | null;
   color: 'green' | 'red' | 'auto';
 }) {
-  const resolved = color === 'auto' ? (value >= 0 ? 'green' : 'red') : color;
+  const resolved = color === 'auto' ? ((value ?? 0) >= 0 ? 'green' : 'red') : color;
   const hex = resolved === 'green' ? '#22c55e' : '#ef4444';
 
   return (
     <div className="bg-surface-raised border border-border rounded-lg p-4">
       <div className="text-xs text-text-muted uppercase tracking-wide">{label}</div>
-      <div className="text-2xl font-bold font-mono tabular-nums mt-1" style={{ color: hex }}>
-        {money(value)}
-      </div>
+      {value === null ? (
+        // Unknown, not zero (NN-09): the net-worth request failed.
+        <div className="text-2xl font-bold font-mono mt-1 text-text-muted" aria-label={`${label} unknown`}>
+          —
+        </div>
+      ) : (
+        <div className="text-2xl font-bold font-mono tabular-nums mt-1" style={{ color: hex }}>
+          {money(value)}
+        </div>
+      )}
     </div>
   );
 }
@@ -158,7 +165,7 @@ function AddAccountButton({ auth, onClick }: { auth: WriteAuthStatus | null; onC
 }
 
 export function AccountsTab() {
-  const { data: netWorth, loading: nwLoading, refetch: refetchNetWorth } = useApi<NetWorthResponse>('/api/net-worth');
+  const { data: netWorth, loading: nwLoading, error: nwError, refetch: refetchNetWorth } = useApi<NetWorthResponse>('/api/net-worth');
   const { data: trend, loading: trendLoading } = useApi<NetWorthTrendPoint[]>(
     '/api/net-worth/trend?months=12',
   );
@@ -191,6 +198,7 @@ export function AccountsTab() {
   }, [accounts]);
 
   const listState = accountsListState(accounts, acctOffline);
+  const cards = netWorthCards(netWorth);
 
   // Skeleton on first load only, so refetching after "Add account" doesn't blank the tab.
   const loading = (nwLoading && !netWorth) || (trendLoading && !trend) || (acctLoading && !accounts);
@@ -198,7 +206,7 @@ export function AccountsTab() {
   if (loading) {
     return (
       <div className="flex-1 overflow-y-auto p-3 sm:p-6 space-y-4">
-        <div className="grid grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4">
           {[0, 1, 2].map((i) => (
             <div key={i} className="bg-surface-raised border border-border rounded-lg p-4">
               <div className="h-[48px] animate-pulse bg-border-muted rounded" />
@@ -215,11 +223,19 @@ export function AccountsTab() {
   return (
     <div className="flex-1 overflow-y-auto p-3 sm:p-6 space-y-4">
       {/* Stat cards */}
-      <div className="grid grid-cols-3 gap-4">
-        <StatCard label="Total Assets" value={netWorth?.totalAssets ?? 0} color="green" />
-        <StatCard label="Total Liabilities" value={netWorth?.totalLiabilities ?? 0} color="red" />
-        <StatCard label="Net Worth" value={netWorth?.netWorth ?? 0} color="auto" />
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4">
+        <StatCard label="Total Assets" value={cards.totalAssets} color="green" />
+        <StatCard label="Total Liabilities" value={cards.totalLiabilities} color="red" />
+        <StatCard label="Net Worth" value={cards.netWorth} color="auto" />
       </div>
+      {!netWorth && nwError && (
+        <p className="text-sm text-text-muted m-0" data-testid="net-worth-load-error">
+          Couldn't load your totals.{' '}
+          <button type="button" onClick={refetchNetWorth} className="text-xs text-green hover:underline min-h-6 min-w-6">
+            Retry
+          </button>
+        </p>
+      )}
 
       {/* Net worth trend chart */}
       {trend && trend.length > 0 && <NetWorthChart data={trend} loading={trendLoading} />}
