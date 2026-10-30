@@ -2,7 +2,7 @@
  * The one snapshot both agent-access surfaces render from (`GET /api/mcp/state`):
  * Settings -> Agent access and the bridge's floating panel. Because both read
  * this, they cannot disagree about whether agent access is on, what a tool's
- * policy is, which grants this tab holds, or what is waiting for approval.
+ * policy is, which grants agents hold (one list per profile, per user with auth on), or what is waiting for approval.
  */
 import type { Database } from '../db/compat-sqlite.js';
 import { MCP_TOOL_CATALOG } from './tool-catalog.js';

@@ -28,9 +28,9 @@ import type { Database } from '../db/compat-sqlite.js';
 import {
   createGrants,
   getGrant,
-  listGrantsForSession,
+  listProfileGrants,
   revokeGrant,
-  revokeGrantsForSession,
+  revokeProfileGrants,
   recentGrantSessions,
   validateGrant,
   createOperation,
@@ -179,7 +179,21 @@ function grantScopeParams(scope: RequestScope) {
 }
 
 function ownerOf(scope: RequestScope): GrantOwner {
-  return { userId: scope.userId, profile: scope.profile, origin: scope.origin };
+  return { userId: scope.userId, profile: scope.profile };
+}
+
+/**
+ * The tools a tab cannot use but a client token can, granted alongside any write tool a client token could also
+ * call: `get_operation_result` only reads back the outcome of a change that same token proposed, so a person who
+ * lets agents propose changes does not have to know it exists.
+ */
+function companionToolsFor(toolNames: string[]): string[] {
+  const proposesOverHttp = toolNames.some((name) => {
+    const def = getToolDef(name)!;
+    return isWriteTool(def) && def.transports.includes('http-mcp');
+  });
+  if (!proposesOverHttp) return [];
+  return MCP_TOOL_CATALOG.filter((def) => !def.transports.includes('webmcp') && def.transports.includes('http-mcp') && !isWriteTool(def)).map((def) => def.name);
 }
 
 /** Static catalog metadata for the dashboard's grant picker UI — not the same as what's exposed to an agent. */
@@ -219,7 +233,7 @@ export function grantLocalAccess(
   if (unknown.length > 0) {
     return fail(unknown.some((n) => retiredNameHint(n)) ? 404 : 400, 'unknown_tool', `Unknown tool(s): ${unknown.map((n) => unknownToolLabel(n)).join(', ')}`);
   }
-  // A tab can only use what its transport offers; `get_operation_result`, for one, belongs to /mcp tokens.
+  // Agent access lists what a tab offers; `get_operation_result`, for one, comes along with a write tool (below).
   const notForTabs = toolNames.filter((name) => !getToolDef(name)!.transports.includes('webmcp'));
   if (notForTabs.length > 0) {
     return fail(400, 'invalid_args', `${notForTabs[0]} is not available in the dashboard tab. External clients get it with a client token.`);
@@ -247,13 +261,19 @@ export function grantLocalAccess(
     return fail(429, 'rate_limited', `Too many new agent sessions this hour (limit ${MAX_NEW_SESSIONS_PER_HOUR}). Reuse this tab's session or wait.`, { retryAfterSec: 3600 });
   }
 
+  // One list per profile (per user with auth on): every tab of every browser and every client token of this user
+  // sees these grants. The session and origin they were made from are kept for the audit trail only.
+  const wanted = [...new Set(toolNames)];
+  // Only with auth on: without it a client is never offered a write tool, so it never has an outcome to read back.
+  const companions = (isAuthEnabled(db) ? companionToolsFor(wanted) : []).filter((name) => !wanted.includes(name) && getEffectivePolicy(db, scope.userId, name) !== 'off');
   const grants = createGrants(db, {
     ...grantScopeParams(scope),
-    tools: [...new Set(toolNames)].map((name) => ({ name, schemaDigest: schemaDigest(name) })),
+    tools: [...wanted, ...companions].map((name) => ({ name, schemaDigest: schemaDigest(name) })),
     // Per profile (15 min, 1 h, 4 h or 12 h). Only new grants: existing ones keep the expiry they were made with.
     ttlMs: getGrantTtlMinutes() * 60_000,
   });
-  return { ok: true, grants };
+  // The answer names what the person ticked; a companion is not a choice they made.
+  return { ok: true, grants: grants.filter((g) => wanted.includes(g.tool_name)) };
 }
 
 /**
@@ -268,9 +288,14 @@ function ownerFilter(scope: RequestScope, opts: GrantOwnerOptions): GrantOwner |
   return opts.anyOwner ? undefined : ownerOf(scope);
 }
 
-/** Grants for one session, filtered to the caller's own user, profile and origin (any owner for an admin). */
+/**
+ * The profile's live grants for the caller's own user (any owner for an admin), one per user and tool: when a tool
+ * was granted twice (from two browsers) the longest-lived row stands for it.
+ */
 export function listActiveGrants(db: Database, scope: RequestScope, opts: GrantOwnerOptions = {}): McpGrant[] {
-  return listGrantsForSession(db, scope.sessionGeneration, ownerFilter(scope, opts));
+  const byOwnerAndTool = new Map<string, McpGrant>();
+  for (const g of listProfileGrants(db, scope.profile, ownerFilter(scope, opts))) byOwnerAndTool.set(`${g.user_id}:${g.tool_name}`, g);
+  return [...byOwnerAndTool.values()];
 }
 
 /** Revoke one grant the caller owns. Returns false when it does not exist or belongs to someone else (the route answers 404 for both). */
@@ -278,8 +303,9 @@ export function revokeLocalGrant(db: Database, scope: RequestScope, grantId: str
   return revokeGrant(db, grantId, ownerFilter(scope, opts)) > 0;
 }
 
-export function revokeAllForSession(db: Database, scope: RequestScope, opts: GrantOwnerOptions = {}): number {
-  return revokeGrantsForSession(db, scope.sessionGeneration, ownerFilter(scope, opts));
+/** "Revoke all": the caller's grants in this profile (everyone's for an admin), for every tab, browser and client token. */
+export function revokeAllForProfile(db: Database, scope: RequestScope, opts: GrantOwnerOptions = {}): number {
+  return revokeProfileGrants(db, scope.profile, ownerFilter(scope, opts));
 }
 
 /** Per-user cap on grant creation (`POST /api/mcp/grants`). */
@@ -310,19 +336,18 @@ export interface ExposedTool {
   grantId: string;
 }
 
-/** What the WebMCP bridge / HTTP-MCP client should actually register — empty until grants exist. */
+/**
+ * What the WebMCP bridge / HTTP-MCP client should actually register — empty until grants exist. The profile's grants
+ * for this user, whatever tab, browser or client token asks, narrowed to what `transport` offers.
+ */
 export function exposedTools(db: Database, scope: RequestScope, transport: ToolTransport = 'webmcp'): ExposedTool[] {
   if (!isAgentAccessEnabled()) return [];
-  const grants = listGrantsForSession(db, scope.sessionGeneration).filter(
-    (g) =>
-      g.profile === scope.profile &&
-      g.origin === scope.origin &&
-      g.role === scope.role &&
-      g.user_id === scope.userId &&
-      grantOwnerAllowed(db, g)
-  );
+  const byTool = new Map<string, McpGrant>();
+  for (const g of listProfileGrants(db, scope.profile, ownerOf(scope))) {
+    if (g.role === scope.role && g.schema_digest === schemaDigest(g.tool_name) && grantOwnerAllowed(db, g)) byTool.set(g.tool_name, g);
+  }
   const out: ExposedTool[] = [];
-  for (const grant of grants) {
+  for (const grant of byTool.values()) {
     const def = getToolDef(grant.tool_name);
     if (!def || !def.transports.includes(transport)) continue;
     if (grant.schema_digest !== schemaDigest(def.name)) continue; // stale grant: not callable, so not offered
@@ -461,7 +486,7 @@ export async function callTool(
     if (!validation.ok) {
       return deny('denied_grant', fail(403, 'grant_invalid', `Grant invalid: ${validation.reason}`));
     }
-    principal = tabPrincipal; // the grant is valid for this session: from here on the call is attributable to the tab or token
+    principal = tabPrincipal; // the grant is valid for this caller: from here on the call is attributable to the tab or token
     // Ownership is decided now, not when the request started: auth may have come on while it was in flight, and
     // nothing (an operation, a read-ask) may then be minted for a scope with no owner.
     const unauthenticated = ownerlessWhileAuthOn(db, scope);
@@ -1086,8 +1111,6 @@ export function commitWebMcpOperation(
       userId: operation.user_id,
       role: operation.role,
       profile: currentProfile,
-      origin: operation.origin,
-      sessionGeneration: operation.session_generation,
     });
     if (!validation.ok) {
       const reason = `grant_invalid:${validation.reason}`;

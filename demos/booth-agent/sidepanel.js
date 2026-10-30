@@ -1,6 +1,6 @@
 // The booth panel: picks the Wilson tab, shows its granted tools live, runs a prompt through agent-core (model or
 // scripted) and draws each step as a timeline. It never revokes grants and never opens Wilson's Settings: the staffer
-// does "Revoke all in this browser" in Wilson by hand.
+// does "Revoke all agent grants" in Wilson by hand.
 import { runModel, runScripted, checkAgainstCase, exportRow, isCloudModel, mayNeedApproval, MAX_STEPS } from './agent-core.js';
 import { PROVIDERS, makeChat, originPattern } from './providers.js';
 import { findWilsonTab, makePage } from './page-bridge.js';

@@ -103,7 +103,7 @@ function authHeaders(): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
-/** Every request names this tab by header (never in the URL), so the server can scope grants and operations to it. */
+/** Every request names this tab's agent session by header (never in the URL): it scopes operations and audit rows; grants are profile-wide. */
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     ...init,
@@ -121,7 +121,7 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-/** This browser's agent session, shared by every Wilson tab: a grant made in one tab is live in all of them. */
+/** This browser's agent session id, shared by every Wilson tab. It names the caller in Activity; grants are profile-wide, so it grants nothing by itself. */
 function getSessionGeneration(): string {
   return agentSessionId();
 }
@@ -909,7 +909,7 @@ async function syncRegisteredTools(): Promise<void> {
 
 // ── The floating panel ───────────────────────────────────────────────────────
 //
-// Status, the kill switch, this tab's grants, what is waiting for you, and the
+// Status, the kill switch, the profile's grants, what is waiting for you, and the
 // last five calls. Policies, grant lifetime, client tokens and the full log live
 // in Settings -> Agent access; the panel links there. Both read the same state.
 
@@ -985,7 +985,7 @@ function buildPanel(): void {
     panel.replaceChildren();
     panel.style.borderColor = state && !state.enabled ? `${T.red}80` : T.border;
 
-    panel.append(el('div', 'font-weight:700;font-size:13px;margin-bottom:2px;', document.modelContext ? 'Agent access in this browser' : 'WebMCP is not available in this browser'));
+    panel.append(el('div', 'font-weight:700;font-size:13px;margin-bottom:2px;', document.modelContext ? 'Agent access' : 'WebMCP is not available in this browser'));
     if (!document.modelContext) panel.append(el('div', `color:${T.muted};font-size:11px;`, 'Chrome origin trial only. External MCP clients still work.'));
 
     if (!state) {
@@ -1019,7 +1019,7 @@ function buildPanel(): void {
       kill.append(row);
     } else {
       const live = state.tools.filter((t) => t.grant).length;
-      kill.append(el('div', `color:${live > 0 ? T.green : T.muted};margin-top:4px;`, `${live} tool${live === 1 ? '' : 's'} live in this browser · ${state.pending.length} pending`));
+      kill.append(el('div', `color:${live > 0 ? T.green : T.muted};margin-top:4px;`, `${live} tool${live === 1 ? '' : 's'} live for agents · ${state.pending.length} pending`));
     }
     panel.append(kill);
 
@@ -1027,7 +1027,7 @@ function buildPanel(): void {
     const rows = buildToolRows(state, state.role);
     const granted = new Set(rows.filter((r) => r.grantState.kind === 'granted').map((r) => r.name));
     const wanted = draft ?? new Set(granted);
-    const grants = section('This browser');
+    const grants = section('Every agent');
     for (const row of rows) {
       const line = el('label', `display:flex;align-items:center;gap:8px;padding:3px 0;${row.grantable || granted.has(row.name) ? '' : 'opacity:.5;'}`);
       const box = document.createElement('input') as HTMLInputElement;

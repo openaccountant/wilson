@@ -43,7 +43,7 @@ type RouteRow = {
   method: 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   /** As the static extractor prints it: regex groups -> `:id`, word alternations kept, optional group as `[...]`. */
   pattern: string;
-  /** Concrete request path (placeholders filled in at run time: {adminId} {viewerTokenId} {adminTokenId}). */
+  /** Concrete request path (placeholders filled in at run time: {adminId} {adminChatSessionId}). */
   path: string;
   body?: unknown;
 } & Kind;
@@ -113,10 +113,9 @@ const ROUTES: RouteRow[] = [
   { file: M, method: 'POST', pattern: '/api/mcp/operations/:id/approve', path: '/api/mcp/operations/op-does-not-exist/approve', kind: 'refuse', status: [403, 404], control: false },
   { file: M, method: 'POST', pattern: '/api/mcp/operations/:id/reject', path: '/api/mcp/operations/x/reject', kind: 'allowed', reason: 'A denial never writes (mcp-routes.ts:446-451)' },
   { file: M, method: 'POST', pattern: '/api/mcp/operations/:id/cancel', path: '/api/mcp/operations/x/cancel', kind: 'self', reason: 'Cancels the caller\'s own pending operation (scoped to its session)' },
-  { file: M, method: 'POST', pattern: '/api/mcp/client-tokens', path: '/api/mcp/client-tokens', kind: 'self', reason: 'Own /mcp client tokens; a viewer may mint read tools only (client-tokens.ts:127)', viewerVariant: { body: { name: 'viewer-writer', tools: [WRITE_TOOL] } }, control: { body: { name: 'admin-writer', tools: [WRITE_TOOL] } } },
+  { file: M, method: 'POST', pattern: '/api/mcp/client-tokens', path: '/api/mcp/client-tokens', kind: 'self', reason: 'Own /mcp client tokens. A token carries no tools: it uses its owner\'s grants, and a viewer cannot grant a write tool (POST /api/mcp/grants above)' },
   { file: M, method: 'DELETE', pattern: '/api/mcp/client-tokens/:id[/rotate]', path: '/api/mcp/client-tokens/x', kind: 'self', reason: 'Revokes a token the caller can see (own, or any for an admin)' },
-  { file: M, method: 'POST', pattern: '/api/mcp/client-tokens/:id[/rotate]', path: '/api/mcp/client-tokens/x/rotate', kind: 'self', reason: 'Rotates a token the caller can see; the mint rules (role) apply again' },
-  { file: M, method: 'PUT', pattern: '/api/mcp/client-tokens/:id/tools', path: '/api/mcp/client-tokens/{viewerTokenId}/tools', kind: 'self', reason: 'Edits a visible token\'s tool list under the mint rules', viewerVariant: { body: { tools: [WRITE_TOOL] } }, control: { path: '/api/mcp/client-tokens/{adminTokenId}/tools', body: { tools: [WRITE_TOOL] } } },
+  { file: M, method: 'POST', pattern: '/api/mcp/client-tokens/:id[/rotate]', path: '/api/mcp/client-tokens/x/rotate', kind: 'self', reason: 'Rotates a token the caller can see (owner only); the new token has no tools of its own either' },
   { file: M, method: 'PUT', pattern: '/api/mcp/settings', path: '/api/mcp/settings', body: { enabled: false }, kind: 'refuse', control: { body: {} } },
   { file: M, method: 'PUT', pattern: '/api/mcp/policies/:id', path: `/api/mcp/policies/${WRITE_TOOL}`, kind: 'self', reason: 'Own per-tool policy; a viewer may only set policies on read tools (policies.ts:17)', viewerVariant: { body: { policy: 'ask' } }, control: { body: { policy: 'ask' } } },
 ];
@@ -240,14 +239,6 @@ beforeAll(async () => {
   server = (await startDashboardServer(db, 0)).server;
   base = `http://localhost:${server.port}`;
   origin = base;
-  // A read-only client token for each, so the token tools route has a token the caller can see.
-  const mint = async (token: string, name: string) => {
-    const r = await send('POST', '/api/mcp/client-tokens', token, { name, tools: [READ_TOOL] });
-    expect(r.status).toBe(200);
-    return (JSON.parse(r.text) as { meta: { id: string } }).meta.id;
-  };
-  vars.viewerTokenId = await mint(viewerToken, 'viewer-reader');
-  vars.adminTokenId = await mint(adminToken, 'admin-reader');
 });
 
 afterAll(() => {

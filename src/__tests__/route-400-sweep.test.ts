@@ -84,7 +84,6 @@ describe('route 400 sweep: judgement, mcp, sync, prelabel', () => {
     ['POST', '/api/mcp/grants/revoke-session'],
     ['POST', '/api/mcp/call'],
     ['POST', '/api/mcp/client-tokens'],
-    ['PUT', '/api/mcp/client-tokens/nope/tools'],
     ['PUT', '/api/mcp/settings'],
     ['PUT', '/api/mcp/policies/search_transactions'],
     ['PUT', '/api/prelabel/settings'],
@@ -162,8 +161,7 @@ describe('route 400 sweep: judgement, mcp, sync, prelabel', () => {
       ['POST', '/api/mcp/grants'],
       ['POST', '/api/mcp/grants/revoke-session'],
       ['POST', '/api/mcp/client-tokens'],
-      ['PUT', '/api/mcp/client-tokens/nope/tools'],
-      ['PUT', '/api/mcp/settings'],
+        ['PUT', '/api/mcp/settings'],
       ['PUT', '/api/mcp/policies/%ZZ'],
       ['PUT', '/api/prelabel/settings'],
     ];

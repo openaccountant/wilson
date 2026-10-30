@@ -681,7 +681,7 @@ describe('a shrinking live set unregisters at once, hidden or visible (tools gra
     await until(() => boot.registered.size === 3);
     expect([...boot.registered.keys()].sort()).toEqual([...GRANT].sort());
     const live = (await (await bfetch(boot.base + '/api/mcp/tools', { headers: { [SESSION_HEADER]: boot.session } })).json()) as { tools: { name: string }[] };
-    expect(live.tools.length).toBe(6); // the server lists each tool once per live grant
+    expect(live.tools.length).toBe(3); // one entry per tool, however often it was granted (grants are profile-wide)
     return { ...boot, post, registry };
   }
 

@@ -10,7 +10,10 @@
  * Terminology:
  * - "grant": a standing, scoped permission for one tool, created by an
  *   explicit local user gesture. Bound to {tool+schema digest, user/role,
- *   profile, origin, session generation, expiry}.
+ *   profile, expiry}: one list per profile (per user with auth on) that every
+ *   agent surface shares, every tab of every browser and every client token.
+ *   The origin and session generation it was made from are recorded for the
+ *   audit trail only.
  * - "operation": one prepared mutation (prepare/commit protocol). Carries
  *   its own copy of the scope it was prepared under, plus the before/after
  *   delta the confirmation UI renders.
@@ -74,12 +77,11 @@ export interface McpOperation {
   resolved_at: string | null;
 }
 
+/** What a grant is checked against. Origin and session are not part of it: grants are profile-wide. */
 export interface GrantScope {
   userId: number | null;
   role: Role;
   profile: string;
-  origin: string;
-  sessionGeneration: string;
 }
 
 export interface GrantValidationFailure {
@@ -237,19 +239,47 @@ export function getGrant(db: Database, id: string): McpGrant | null {
   return row ?? null;
 }
 
-/** Ownership filter: a grant belongs to one {user, profile, origin}. `user_id IS` matches NULL (auth off) too. */
+/** Ownership filter: a grant belongs to one {user, profile}. `user_id IS` matches NULL (auth off) too. */
 export interface GrantOwner {
   userId: number | null;
   profile: string;
-  origin: string;
 }
 
-const OWNER_SQL = 'user_id IS @ownerUserId AND profile = @ownerProfile AND origin = @ownerOrigin';
+const OWNER_SQL = 'user_id IS @ownerUserId AND profile = @ownerProfile';
 
 function ownerParams(owner: GrantOwner) {
-  return { ownerUserId: owner.userId, ownerProfile: owner.profile, ownerOrigin: owner.origin };
+  return { ownerUserId: owner.userId, ownerProfile: owner.profile };
 }
 
+/**
+ * Before grants were profile-wide a client token carried its own tool list as grant rows under `tok:<id>`. Those
+ * rows are not part of the profile's list: never listed, never valid, and they expire or die with their token.
+ */
+const LEGACY_TOKEN_SESSION_PREFIX = 'tok:';
+const NOT_LEGACY_TOKEN_SQL = `session_generation NOT LIKE '${LEGACY_TOKEN_SESSION_PREFIX}%'`;
+
+/**
+ * The live grants of one profile, for every agent surface: any tab of any browser and every client token. `owner`
+ * narrows it to one user (always, except for an admin acting on everyone's grants). Ordered by tool, then expiry,
+ * so a Map built from it keeps the longest-lived row when the same tool was granted twice.
+ */
+export function listProfileGrants(db: Database, profile: string, owner?: GrantOwner): McpGrant[] {
+  const epoch = getKillSwitchEpoch();
+  const rows = db.prepare(`
+    SELECT * FROM mcp_grants
+    WHERE profile = @profile AND ${NOT_LEGACY_TOKEN_SQL} AND revoked_at IS NULL AND julianday(expires_at) > julianday(@now)
+      ${owner ? `AND ${OWNER_SQL}` : ''}
+    ORDER BY tool_name, julianday(expires_at)
+  `).all({ profile, now: nowIso(), ...(owner ? ownerParams(owner) : {}) }) as McpGrant[];
+  // Same rule as validateGrant: a grant made at or before the last kill-switch flip is dead, including one in a
+  // profile whose rows the flip never touched. Listing it would show (and register) a tool that always fails.
+  return epoch > 0 ? rows.filter((g) => dbTimeMs(g.created_at) > epoch) : rows;
+}
+
+/**
+ * The live grants made FROM one session (a tab's agent session, or a legacy `tok:<id>` token list). Not what an
+ * agent may use (that is `listProfileGrants`): kept for the audit view of where a grant came from, and for tests.
+ */
 export function listGrantsForSession(db: Database, sessionGeneration: string, owner?: GrantOwner): McpGrant[] {
   const epoch = getKillSwitchEpoch();
   const rows = db.prepare(`
@@ -258,19 +288,37 @@ export function listGrantsForSession(db: Database, sessionGeneration: string, ow
       ${owner ? `AND ${OWNER_SQL}` : ''}
     ORDER BY tool_name
   `).all({ sessionGeneration, now: nowIso(), ...(owner ? ownerParams(owner) : {}) }) as McpGrant[];
-  // Same rule as validateGrant: a grant made at or before the last kill-switch flip is dead, including one in a
-  // profile whose rows the flip never touched. Listing it would show (and register) a tool that always fails.
   return epoch > 0 ? rows.filter((g) => dbTimeMs(g.created_at) > epoch) : rows;
 }
 
-/** Revoke one grant. With `owner`, only a grant that owner holds is touched. Returns the number of rows revoked. */
+/**
+ * Revoke one grant, and with it every other live grant of the same tool for the same user and profile (the tool was
+ * granted from two browsers): unticking a tool takes it away from every agent. With `owner`, only a grant that owner
+ * holds is touched. Returns the number of rows revoked.
+ */
 export function revokeGrant(db: Database, id: string, owner?: GrantOwner): number {
-  const result = db.prepare(
-    `UPDATE mcp_grants SET revoked_at = datetime('now') WHERE id = @id AND revoked_at IS NULL ${owner ? `AND ${OWNER_SQL}` : ''}`
-  ).run({ id, ...(owner ? ownerParams(owner) : {}) });
+  const target = db.prepare(`SELECT * FROM mcp_grants WHERE id = @id AND revoked_at IS NULL ${owner ? `AND ${OWNER_SQL}` : ''}`).get({
+    id,
+    ...(owner ? ownerParams(owner) : {}),
+  }) as McpGrant | undefined;
+  if (!target) return 0;
+  const result = db.prepare(`
+    UPDATE mcp_grants SET revoked_at = datetime('now')
+    WHERE revoked_at IS NULL AND (id = @id OR (tool_name = @toolName AND user_id IS @userId AND profile = @profile AND ${NOT_LEGACY_TOKEN_SQL}))
+  `).run({ id, toolName: target.tool_name, userId: target.user_id, profile: target.profile });
   return (result as { changes: number }).changes;
 }
 
+/** "Revoke all": every live grant of the profile (narrowed to `owner` unless an admin acts on everyone's). */
+export function revokeProfileGrants(db: Database, profile: string, owner?: GrantOwner): number {
+  const result = db.prepare(
+    `UPDATE mcp_grants SET revoked_at = datetime('now')
+     WHERE profile = @profile AND revoked_at IS NULL ${owner ? `AND ${OWNER_SQL}` : ''}`
+  ).run({ profile, ...(owner ? ownerParams(owner) : {}) });
+  return (result as { changes: number }).changes;
+}
+
+/** Revoke the legacy grant rows of one client token (`tok:<id>`) when the token itself is revoked. */
 export function revokeGrantsForSession(db: Database, sessionGeneration: string, owner?: GrantOwner): number {
   const result = db.prepare(
     `UPDATE mcp_grants SET revoked_at = datetime('now')
@@ -342,11 +390,11 @@ export function validateGrant(
   if (dbTimeMs(grant.created_at) <= getKillSwitchEpoch()) return { ok: false, reason: 'kill_switch' };
   const ownerProblem = grantOwnerProblem(db, grant);
   if (ownerProblem) return { ok: false, reason: ownerProblem };
+  // Profile-wide: any tab or client token of the same user, role and profile may use it. A legacy token row is not.
   if (
+    grant.session_generation.startsWith(LEGACY_TOKEN_SESSION_PREFIX) ||
     grant.role !== scope.role ||
     grant.profile !== scope.profile ||
-    grant.origin !== scope.origin ||
-    grant.session_generation !== scope.sessionGeneration ||
     grant.user_id !== scope.userId
   ) {
     return { ok: false, reason: 'scope_mismatch' };
@@ -472,10 +520,18 @@ export function isAgentPresent(db: Database, userId: number | null, profile: str
  */
 export function principalHeldGrantSince(db: Database, principalId: string, sinceMs: number): boolean {
   const rows = db.prepare('SELECT DISTINCT session_generation, created_at FROM mcp_grants').all() as Array<{ session_generation: string; created_at: string | null }>;
-  return rows.some((g) => {
+  const madeHere = rows.some((g) => {
     if (!(dbTimeMs(g.created_at) >= sinceMs)) return false;
     return g.session_generation === `tok:${principalId}` || principalFor(g.session_generation).id === principalId;
   });
+  if (madeHere) return true;
+  // Grants are profile-wide, so a principal may have used grants another tab made: the audit log names each grant
+  // a call ran under, whatever the tab or token.
+  const used = db.prepare(`
+    SELECT g.created_at FROM mcp_grants g
+    WHERE g.id IN (SELECT DISTINCT grant_id FROM mcp_audit_log WHERE principal_id = @principalId AND grant_id IS NOT NULL)
+  `).all({ principalId }) as Array<{ created_at: string | null }>;
+  return used.some((g) => dbTimeMs(g.created_at) >= sinceMs);
 }
 
 /**
@@ -631,8 +687,6 @@ export function readDeliveryRefusal(db: Database, op: McpOperation): string | nu
       userId: op.user_id,
       role: op.role,
       profile: op.profile,
-      origin: op.origin,
-      sessionGeneration: op.session_generation,
     });
     if (!check.ok) return check.reason;
   }

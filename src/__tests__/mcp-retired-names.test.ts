@@ -3,7 +3,7 @@ import { createTestDb, seedTestData } from './helpers.js';
 import { count, grantTools, mintTestToken, testScope } from './mcp-helpers.js';
 import { callTool, exposedTools, grantLocalAccess } from '../mcp/engine.js';
 import { handleMcpHttpRequest } from '../mcp/http-server.js';
-import { checkTokenTools, mintClientToken, updateClientTokenTools } from '../mcp/client-tokens.js';
+import { mintClientToken } from '../mcp/client-tokens.js';
 import { getConfiguredPolicy, setPolicy, type PolicyActor } from '../mcp/policies.js';
 import { createOperation, getOperation } from '../mcp/store.js';
 import { MCP_TOOL_CATALOG } from '../mcp/tool-catalog.js';
@@ -53,19 +53,13 @@ describe('I6 a retired name is refused with a hint on every path', () => {
     expect(grantLocalAccess(db, testScope(), ['not_a_tool'])).toMatchObject({ ok: false, status: 400 });
   });
 
-  test('client token create and tools update: 404 with the hint, and no grant is stored', () => {
+  test('a client token mint ignores its tool list: a retired name stores no grant', () => {
     const db = createTestDb();
     for (const [old] of PAIRS) {
-      expect(checkTokenTools([old], { role: 'admin', authEnabled: true })).toMatchObject({ status: 404, code: 'unknown_tool' });
       const minted = mintClientToken(db, { userId: null, role: 'admin', profile: 'test', authEnabled: false }, { name: 'x', tools: [old] });
-      expect(minted).toMatchObject({ ok: false, status: 404 });
-      if (!minted.ok) expect(minted.error).toContain(hintFor(old));
+      expect(minted).toMatchObject({ ok: true });
     }
-    const { id } = mintTestToken(db, ['get_operation_result']);
-    const owner = { userId: null, role: 'admin' as const, authEnabled: false };
-    expect(updateClientTokenTools(db, id, owner, ['transaction_search'], 'test')).toMatchObject({ ok: false, status: 404 });
-    expect(count(db, 'mcp_grants', "tool_name = 'transaction_search'")).toBe(0);
-    expect(checkTokenTools(['not_a_tool'], { role: 'admin', authEnabled: true })).toMatchObject({ status: 400 });
+    expect(count(db, 'mcp_grants')).toBe(0);
   });
 
   test('PUT /api/mcp/policies/:tool path (setPolicy): 404 with the hint, and no row is written', () => {

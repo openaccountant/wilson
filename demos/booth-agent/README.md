@@ -75,7 +75,8 @@ Wilson's approval card.
 ## Reset between visitors
 
 1. **Reject** any open card.
-2. **Settings → Agent access → Revoke all in this browser.** The panel's tool chips empty.
+2. **Settings → Agent access → Revoke all agent grants.** The panel's tool chips empty. Grants are one list per
+   profile, so this also clears them for every other tab, browser and outside MCP client.
 3. Grant again: tick the five tools, click **Apply**.
 4. Click **Clear** in the panel. Clear only clears the panel: the extension never revokes grants or opens Settings.
 

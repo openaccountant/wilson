@@ -8,7 +8,7 @@ import { getOperation, listGrantsForSession } from '../mcp/store.js';
 import { insertTransactions, setBudget } from '../db/queries.js';
 import { addPendingCategorizationReview, resolveCategorizationReview } from '../db/categorization-review-queries.js';
 import { upsertGoal } from '../db/goal-queries.js';
-import { mintClientToken } from '../mcp/client-tokens.js';
+import { resolveClientToken } from '../mcp/client-tokens.js';
 import { enableAuth } from '../dashboard/auth.js';
 import type { Database } from '../db/compat-sqlite.js';
 
@@ -549,15 +549,12 @@ describe('declarative tools stay inside the dashboard tab', () => {
     for (const name of DECLARATIVE) expect(visible.map((d) => d.name)).not.toContain(name);
   });
 
-  test('a client token cannot be minted for one', async () => {
+  test('a client token never gets one, even with its grants live in Agent access', async () => {
     const db = createTestDb();
     const user = await makeUser(db, 'admin1', 'admin');
     enableAuth(db);
-    for (const name of DECLARATIVE) {
-      const res = mintClientToken(db, { userId: user.id, role: 'admin', profile: 'test', authEnabled: true }, { name: 'ext', tools: [name] });
-      expect(res.ok, name).toBe(false);
-    }
-    expect(() => mintTestToken(db, ['resolve_review_item'], { userId: user.id, authEnabled: true })).toThrow();
+    const { token } = mintTestToken(db, DECLARATIVE, { userId: user.id, authEnabled: true });
+    for (const g of resolveClientToken(db, token, 'test')!.grants) expect(DECLARATIVE).not.toContain(g.tool_name);
   });
 
   test('the in-tab exposed list tells the bridge which are declarative and which autosubmit', () => {

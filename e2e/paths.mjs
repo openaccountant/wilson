@@ -50,7 +50,7 @@ async function grantTool(ab, name) {
   if (already) return { ms: 0, limited: 0 };
   let limited = 0;
   for (let attempt = 0; attempt < 8; attempt++) {
-    const btn = await tagWhere(ab, `${row} button`, `e.innerText.trim() === 'Grant to this browser' && !e.disabled`, { what: `Grant button for ${name}` });
+    const btn = await tagWhere(ab, `${row} button`, `e.innerText.trim() === 'Grant to agents' && !e.disabled`, { what: `Grant button for ${name}` });
     try {
       const ms = await timeMutation(ab, `document.querySelector(${q(row)})?.innerText.includes('Granted') || (document.querySelector('[data-testid="agent-access-center"]')?.innerText ?? '').includes('Too many grant requests')`, () => click(ab, btn), { timeout: 8_000 });
       if (await ab.eval(`document.querySelector(${q(row)})?.innerText.includes('Granted')`)) return { ms, limited };
@@ -455,27 +455,27 @@ export const PATHS = [
     needs: ['admin'],
     async run(ctx) {
       const { ab, step } = ctx;
-      const liveLine = () => ab.eval(`(/\\d+ tools? live in this browser/.exec(document.querySelector('[data-testid="agent-kill-switch"]')?.innerText ?? '') || [''])[0]`);
+      const liveLine = () => ab.eval(`(/\\d+ tools? live for agents/.exec(document.querySelector('[data-testid="agent-kill-switch"]')?.innerText ?? '') || [''])[0]`);
       await step('open Settings -> Agent access', async () => {
         await gotoTab(ab, 'Settings', 'Agent access');
         await ab.must(['scrollintoview', '[data-testid="agent-access-center"]']);
       });
       await step('revoke all grants in this tab (clean start)', async () => {
-        const btn = await ab.eval(`(() => { const b = [...document.querySelectorAll('[data-testid="agent-access-center"] button')].find((b) => b.innerText.trim() === 'Revoke all in this browser'); return b ? !b.disabled : null; })()`);
+        const btn = await ab.eval(`(() => { const b = [...document.querySelectorAll('[data-testid="agent-access-center"] button')].find((b) => b.innerText.trim() === 'Revoke all agent grants'); return b ? !b.disabled : null; })()`);
         if (btn) {
-          await clickText(ab, 'Revoke all in this browser', { within: '[data-testid="agent-access-center"]' });
-          await waitFor(ab, `/\\b0 tools live in this browser/.test(document.querySelector('[data-testid="agent-kill-switch"]').innerText)`, { what: '0 tools live' });
+          await clickText(ab, 'Revoke all agent grants', { within: '[data-testid="agent-access-center"]' });
+          await waitFor(ab, `/\\b0 tools live for agents/.test(document.querySelector('[data-testid="agent-kill-switch"]').innerText)`, { what: '0 tools live' });
         }
       });
       await step('grant a tool to this tab; it is listed as live', async () => {
         const g = await grantTool(ab, 'search_transactions');
         if (g.ms && !g.limited) ctx.mutation('grant tool', g.ms);
-        await waitFor(ab, `/\\b1 tool live in this browser/.test(document.querySelector('[data-testid="agent-kill-switch"]').innerText)`, { what: '1 tool live' });
+        await waitFor(ab, `/\\b1 tool live for agents/.test(document.querySelector('[data-testid="agent-kill-switch"]').innerText)`, { what: '1 tool live' });
       });
       await step('revoke that grant', async () => {
         const row = await toolRow(ab, 'search_transactions');
         const btn = await tagWhere(ab, `${row} button`, `e.innerText.trim() === 'Revoke'`, { what: 'Revoke in row' });
-        const ms = await timeMutation(ab, `[...document.querySelector(${q(row)})?.querySelectorAll('button') ?? []].some((b) => b.innerText.trim() === 'Grant to this browser')`, () => click(ab, btn));
+        const ms = await timeMutation(ab, `[...document.querySelector(${q(row)})?.querySelectorAll('button') ?? []].some((b) => b.innerText.trim() === 'Grant to agents')`, () => click(ab, btn));
         ctx.mutation('revoke grant', ms);
         if (!/\b0 tools live/.test(await liveLine())) throw new Error(`still live: ${await liveLine()}`);
       });
@@ -516,7 +516,7 @@ export const PATHS = [
       await step('kill switch: turn agent access back on', async () => {
         const ms = await timeMutation(ab, `document.querySelector('button[role="switch"][aria-label="Agent access"]')?.getAttribute('aria-checked') === 'true'`, () => click(ab, 'button[role="switch"][aria-label="Agent access"]'));
         ctx.mutation('kill switch on', ms);
-        await waitFor(ab, `/\\b0 tools live in this browser/.test(document.querySelector('[data-testid="agent-kill-switch"]').innerText)`, { what: 'on, 0 tools live (grants do not come back)' });
+        await waitFor(ab, `/\\b0 tools live for agents/.test(document.querySelector('[data-testid="agent-kill-switch"]').innerText)`, { what: 'on, 0 tools live (grants do not come back)' });
       });
     },
   },

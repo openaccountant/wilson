@@ -3,7 +3,7 @@ import { mkdtempSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createTestDb, seedTestData, ensureTestProfile, testAgentAccessFile } from './helpers.js';
-import { bfetch, count, firstTxnId, grantTools, makeUser, mintTestToken, testScope } from './mcp-helpers.js';
+import { bfetch, count, firstTxnId, grantProfileTools, grantTools, makeUser, mintTestToken, testScope } from './mcp-helpers.js';
 import { startDashboardServer, stopDashboardServer } from '../dashboard/server.js';
 import { setInitialProfile, closeAll } from '../dashboard/db-manager.js';
 import { enableAuth, verifyLogin } from '../dashboard/auth.js';
@@ -14,7 +14,7 @@ import { awaitOperationOutcome } from '../mcp/http-server.js';
 import { getGrant, getOperation, validateGrant } from '../mcp/store.js';
 import * as catalogModule from '../mcp/tool-catalog.js';
 import { schemaDigest } from '../mcp/tool-catalog.js';
-import { listClientTokens, mintClientToken, resolveClientToken, updateClientTokenTools } from '../mcp/client-tokens.js';
+import { listClientTokens, mintClientToken, resolveClientToken } from '../mcp/client-tokens.js';
 import { handleMcpHttpRequest } from '../mcp/http-server.js';
 import {
   DEFAULT_AGENT_ACCESS_FILE,
@@ -127,20 +127,17 @@ describe('switching agent access off', () => {
     expect(JSON.stringify(await awaitOperationOutcome(db, out.operation.id, 10))).not.toContain('Grocery');
   });
 
-  test('a client token cannot be minted or edited while it is off: kill_switch, not a policy message', () => {
+  test('a client token cannot be minted while it is off: kill_switch, not a policy message', () => {
     const db = createTestDb();
-    const { id } = mintTestToken(db, ['search_transactions']);
-    const viewer = { userId: null, role: 'admin' as const, authEnabled: false };
     setKillSwitch(db, false);
-    expect(mintClientToken(db, { userId: null, role: 'admin', authEnabled: false, profile: 'test' } as any, { name: 'x', tools: ['search_transactions'] })).toMatchObject({ ok: false, status: 403, code: 'kill_switch' });
-    expect(updateClientTokenTools(db, id, viewer, ['search_transactions'], 'test')).toMatchObject({ ok: false, status: 403, code: 'kill_switch' });
+    expect(mintClientToken(db, { userId: null, role: 'admin', authEnabled: false, profile: 'test' } as any, { name: 'x' })).toMatchObject({ ok: false, status: 403, code: 'kill_switch' });
   });
 
-  test('it also revokes the grants behind client tokens', () => {
+  test('it also revokes the profile grants client tokens use', () => {
     const db = createTestDb();
-    const { id } = mintTestToken(db, ['search_transactions']);
+    mintTestToken(db, ['search_transactions']);
     setKillSwitch(db, false);
-    expect(count(db, 'mcp_grants', `session_generation = 'tok:${id}' AND revoked_at IS NULL`)).toBe(0);
+    expect(count(db, 'mcp_grants', 'revoked_at IS NULL')).toBe(0);
   });
 
   test('it revokes the client tokens themselves: nothing comes back when it is turned on', () => {
@@ -150,10 +147,10 @@ describe('switching agent access off', () => {
     setKillSwitch(db, false);
     setKillSwitch(db, true);
     expect(resolveClientToken(db, token, 'test')).toBeNull();
-    expect(listClientTokens(db, viewer).find((t) => t.id === id)!.revoked_at).not.toBeNull();
-    // The same bearer cannot be handed fresh grants through the tools editor.
-    expect(updateClientTokenTools(db, id, viewer, ['search_transactions', 'category_summary'], 'test')).toBeNull();
-    expect(count(db, 'mcp_grants', `session_generation = 'tok:${id}' AND revoked_at IS NULL`)).toBe(0);
+    expect(listClientTokens(db, viewer, 'test').find((t) => t.id === id)!.revoked_at).not.toBeNull();
+    // Fresh grants in Agent access do not bring the same bearer back.
+    grantProfileTools(db, { userId: null, role: 'admin' }, ['search_transactions']);
+    expect(resolveClientToken(db, token, 'test')).toBeNull();
   });
 
   test('/mcp tools/list is [] while it is off, and the token is not locked out of the list call', async () => {

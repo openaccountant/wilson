@@ -151,13 +151,15 @@ describe('auto-book gate (spec-50 non-negotiables in the demo context)', () => {
     expect(revoked.status).toBe(403);
     expect(rowState(db, txnId)).toEqual({ category: null, revision: 1 });
 
-    // Grant from a foreign tab/session generation.
+    // A grant made in another tab or browser is the same profile-wide grant: the call is gated by the card,
+    // so it only prepares a pending operation and the row is still untouched.
     const other = await grantTool(base, '22222222-2222-4222-8222-222222222222');
-    const foreign = await callAs(base, '11111111-1111-4111-8111-111111111111', {
+    const elsewhere = await callAs(base, '11111111-1111-4111-8111-111111111111', {
       grantId: other.id, tool: 'categorize_transaction',
       args: { id: txnId, category: 'Home' },
     });
-    expect(foreign.status).toBe(403);
+    expect(elsewhere.status).toBe(200);
+    expect(elsewhere.body.kind).toBe('operation');
     expect(rowState(db, txnId)).toEqual({ category: null, revision: 1 });
 
     void importedIds;
