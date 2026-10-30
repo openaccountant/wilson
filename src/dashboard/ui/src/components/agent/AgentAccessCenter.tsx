@@ -108,7 +108,7 @@ export function AgentAccessCenter() {
           onClick={() => void change(() => agentApi('/api/mcp/grants/revoke-session', { method: 'POST', body: JSON.stringify({}) }))}
           className="px-3 py-1.5 rounded text-xs font-medium cursor-pointer border border-border bg-transparent text-red hover:bg-red/10 disabled:opacity-40 disabled:cursor-default"
         >
-          Revoke all in this tab
+          Revoke all in this browser
         </button>
       </div>
 

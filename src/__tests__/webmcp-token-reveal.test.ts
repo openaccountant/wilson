@@ -24,7 +24,7 @@ describe('tokenRevealModel', () => {
     expect(model.kind).toBe('blocked');
     expect(JSON.stringify(model)).not.toContain(TOKEN);
     expect(JSON.stringify(model)).not.toContain('wmcp_');
-    expect(model).toMatchObject({ message: "Revoke this tab's agent grants to reveal a new token" });
+    expect(model).toMatchObject({ message: "Revoke this browser's agent grants to reveal a new token" });
   });
 
   test('the countdown only starts once the token is actually shown, not while it is blocked', () => {

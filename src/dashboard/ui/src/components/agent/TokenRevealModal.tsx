@@ -37,7 +37,7 @@ export function TokenRevealModal({
                 disabled={revoking}
                 className="px-3 py-1.5 rounded text-xs font-medium cursor-pointer border-none bg-red/20 text-red hover:bg-red/30 disabled:opacity-40 disabled:cursor-default"
               >
-                {revoking ? 'Revoking…' : "Revoke this tab's agent grants"}
+                {revoking ? 'Revoking…' : "Revoke this browser's agent grants"}
               </button>
             </div>
           </>

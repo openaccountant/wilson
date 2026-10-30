@@ -511,7 +511,7 @@ Group 4. *How much did I spend on dining this month?*
 
 **Activity:** The revoke; no tool call reaches Wilson
 
-**Notes:** Doc: 'ask anything'. Needs a person first: grant and Apply, then Settings → Agent access → Revoke all in this tab (or wait an hour). Only the step after that is scripted. In model mode the tool list is empty, so expect an 'answer' with no calls ('differs', but correct).
+**Notes:** Doc: 'ask anything'. Needs a person first: grant and Apply, then Settings → Agent access → Revoke all in this browser (or wait an hour). Only the step after that is scripted. In model mode the tool list is empty, so expect an 'answer' with no calls ('differs', but correct).
 
 ## Group 5
 

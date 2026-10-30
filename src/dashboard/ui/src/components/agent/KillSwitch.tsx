@@ -35,7 +35,7 @@ export function KillSwitch({
           </div>
           {state.enabled ? (
             <div className={`text-xs mt-0.5 ${live > 0 ? 'text-green' : 'text-text-muted'}`}>
-              {live} tool{live === 1 ? '' : 's'} live in this tab · {state.pending.length} pending
+              {live} tool{live === 1 ? '' : 's'} live in this browser · {state.pending.length} pending
             </div>
           ) : (
             <div className="text-xs mt-0.5 text-red">{KILL_SWITCH_OFF_LINE}</div>

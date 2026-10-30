@@ -19,7 +19,7 @@
 /** How long the plaintext stays on screen. */
 export const TOKEN_REVEAL_TTL_MS = 30_000;
 
-export const TOKEN_REVEAL_BLOCKED_MESSAGE = "Revoke this tab's agent grants to reveal a new token";
+export const TOKEN_REVEAL_BLOCKED_MESSAGE = "Revoke this browser's agent grants to reveal a new token";
 
 export interface TokenRevealInput {
   /** The plaintext from the mint response, or null when there is nothing to show. */

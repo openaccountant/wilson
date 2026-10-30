@@ -27,7 +27,7 @@ import {
   placeholderPxFor,
 } from '../mcp/confirmation-card.js';
 import {
-  WILSON_MCP_SESSION_KEY,
+  agentSessionId,
   WILSON_OPEN_AGENT_PANEL_EVENT,
   WILSON_GRANTS_CHANGED_EVENT,
   WILSON_AGENT_STATE_CHANGED_EVENT,
@@ -82,7 +82,6 @@ interface ToolAnnotations {
 type McpOperation = AgentPendingOperation & { outcome_json?: string | null };
 
 const AUTH_KEY = 'wilson_auth_token';
-const SESSION_KEY = WILSON_MCP_SESSION_KEY;
 const OPEN_PANEL_EVENT = WILSON_OPEN_AGENT_PANEL_EVENT;
 const GRANTS_CHANGED_EVENT = WILSON_GRANTS_CHANGED_EVENT;
 const STATE_CHANGED_EVENT = WILSON_AGENT_STATE_CHANGED_EVENT;
@@ -122,19 +121,9 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-/**
- * Fresh per browser tab: sessionStorage is never shared across tabs, even
- * same-origin ones, so two tabs naturally get independent grants without
- * any extra bookkeeping — this alone satisfies the "two tabs, different
- * grants" acceptance case.
- */
+/** This browser's agent session, shared by every Wilson tab: a grant made in one tab is live in all of them. */
 function getSessionGeneration(): string {
-  let id = sessionStorage.getItem(SESSION_KEY);
-  if (!id) {
-    id = crypto.randomUUID();
-    sessionStorage.setItem(SESSION_KEY, id);
-  }
-  return id;
+  return agentSessionId();
 }
 
 // ── Forensic Noir, in constants ──────────────────────────────────────────────
@@ -996,7 +985,7 @@ function buildPanel(): void {
     panel.replaceChildren();
     panel.style.borderColor = state && !state.enabled ? `${T.red}80` : T.border;
 
-    panel.append(el('div', 'font-weight:700;font-size:13px;margin-bottom:2px;', document.modelContext ? 'Agent access for this tab' : 'WebMCP is not available in this browser'));
+    panel.append(el('div', 'font-weight:700;font-size:13px;margin-bottom:2px;', document.modelContext ? 'Agent access in this browser' : 'WebMCP is not available in this browser'));
     if (!document.modelContext) panel.append(el('div', `color:${T.muted};font-size:11px;`, 'Chrome origin trial only. External MCP clients still work.'));
 
     if (!state) {
@@ -1030,7 +1019,7 @@ function buildPanel(): void {
       kill.append(row);
     } else {
       const live = state.tools.filter((t) => t.grant).length;
-      kill.append(el('div', `color:${live > 0 ? T.green : T.muted};margin-top:4px;`, `${live} tool${live === 1 ? '' : 's'} live in this tab · ${state.pending.length} pending`));
+      kill.append(el('div', `color:${live > 0 ? T.green : T.muted};margin-top:4px;`, `${live} tool${live === 1 ? '' : 's'} live in this browser · ${state.pending.length} pending`));
     }
     panel.append(kill);
 
@@ -1038,7 +1027,7 @@ function buildPanel(): void {
     const rows = buildToolRows(state, state.role);
     const granted = new Set(rows.filter((r) => r.grantState.kind === 'granted').map((r) => r.name));
     const wanted = draft ?? new Set(granted);
-    const grants = section('This tab');
+    const grants = section('This browser');
     for (const row of rows) {
       const line = el('label', `display:flex;align-items:center;gap:8px;padding:3px 0;${row.grantable || granted.has(row.name) ? '' : 'opacity:.5;'}`);
       const box = document.createElement('input') as HTMLInputElement;
