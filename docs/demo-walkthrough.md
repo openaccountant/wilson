@@ -46,4 +46,7 @@ low-confidence guesses are waiting for you in Review. The dates move with today,
 get things wrong. Start a **+ New Chat** for each new task: in a long conversation it may answer from what was said
 earlier instead of looking the data up.
 
+**Outside agents:** to show an AI agent using Wilson through WebMCP or an MCP client (with grants, approval cards
+and the Activity log), follow [the WebMCP booth demo script](demo-webmcp-script.md).
+
 When you are done: `bun run demo:down`. It stops the dashboard and deletes the sandbox folder.
