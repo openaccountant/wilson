@@ -31,6 +31,7 @@ import { SpendingLevel1 } from './SpendingLevel1';
 import { SpendingLevel2 } from './SpendingLevel2';
 import { SpendingLevel3 } from './SpendingLevel3';
 import { TxnDrawer } from './TxnDrawer';
+import { PnlStrip } from '@/components/PnlCard';
 
 /**
  * Spending drill-down card (replaces the Overview donut). The level is derived
@@ -196,6 +197,8 @@ export function SpendingDrill() {
     rowsSettled,
     reportCount: setCrumbCount,
     above: (
+      <>
+      <PnlStrip />
       <div className="flex items-center justify-between gap-2 mb-2">
         <DrillBreadcrumb drill={drill} go={go} count={crumbCount} />
         <label className="flex items-center gap-1 text-[11px] text-text-secondary uppercase tracking-wide shrink-0">
@@ -211,6 +214,7 @@ export function SpendingDrill() {
           </select>
         </label>
       </div>
+      </>
     ),
   };
 

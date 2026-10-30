@@ -7,7 +7,6 @@ import { SavingsSparkline } from '@/components/SavingsSparkline';
 import { CashflowForecast } from '@/components/CashflowForecast';
 import { SpendingDrill } from '@/components/spending/SpendingDrill';
 import { FilteredBadge } from '@/components/FilteredBadge';
-import { PnlCard } from '@/components/PnlCard';
 import { BudgetBars } from '@/components/BudgetBars';
 import { AlertList } from '@/components/AlertList';
 import { LiabilitiesCard } from '@/components/LiabilitiesCard';
@@ -137,11 +136,8 @@ export function OverviewTab() {
           <CashflowForecast />
         </div>
 
-        {/* Spending drill-down (L1 categories → L2 merchants → L3 merchant → txn) + P&L */}
-        <div className="grid grid-cols-1 md:grid-cols-[minmax(0,2fr)_minmax(0,1fr)] gap-4 items-start">
-          <SpendingDrill />
-          <PnlCard />
-        </div>
+        {/* Spending drill-down (L1 categories → L2 merchants → L3 merchant → txn), with Profit & Loss at its top */}
+        <SpendingDrill />
 
         {/* Budget bars + Alerts + Liabilities */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">

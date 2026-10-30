@@ -39,7 +39,9 @@ describe('phone layout source guards (#180)', () => {
   test('every Overview grid stacks to one column below md', () => {
     const src = read('tabs/OverviewTab.tsx');
     const grids = src.match(/className="grid [^"]*"/g) ?? [];
-    expect(grids.length).toBeGreaterThanOrEqual(4);
+    // Three grid rows (heatmap+streak, budget/savings/forecast, budget bars/alerts/liabilities); the Spending card,
+    // which now carries Profit & Loss, spans the full width on its own.
+    expect(grids.length).toBeGreaterThanOrEqual(3);
     for (const g of grids) expect(g).toContain('grid-cols-1');
   });
 
@@ -67,7 +69,8 @@ describe('phone layout source guards (#180)', () => {
       'components/StreakCounter.tsx': /h-\[\d+px\] md:h-\[\d+px\] animate-pulse/,
       'components/BudgetCountdown.tsx': /h-\[\d+px\] md:h-\[\d+px\] animate-pulse/,
       'components/CashflowForecast.tsx': /h-\[\d+px\] md:h-\[\d+px\](?: xl:h-\[\d+px\])? animate-pulse/,
-      'components/PnlCard.tsx': /h-\[\d+px\] md:h-\[\d+px\] animate-pulse/,
+      // The P&L strip sits inside the Spending card and is laid out by that card's width (container query).
+      'components/PnlCard.tsx': /h-\[\d+px\] @sm:h-\[\d+px\] animate-pulse/,
       'components/AlertList.tsx': /h-\[\d+px\] md:h-\[\d+px\] animate-pulse/,
       'components/LiabilitiesCard.tsx': /h-\[\d+px\] md:h-\[\d+px\] animate-pulse/,
       'components/SpendingHeatmap.tsx': /heightClass="h-\[\d+px\] md:h-\[\d+px\]"/,
