@@ -665,7 +665,7 @@ interface ModelContextTool {
   description: string;
   inputSchema?: unknown;
   annotations?: ToolAnnotations;
-  execute: (inputObject: Record<string, unknown>, options: { signal: AbortSignal }) => Promise<unknown>;
+  execute: (inputObject: Record<string, unknown>, options?: { signal?: AbortSignal }) => Promise<unknown>;
 }
 
 interface ModelContextRegisterToolOptions {
@@ -786,7 +786,11 @@ function autoOpen(): AutoOpen {
  * form's runner. Every other tool is one server call, on any tab (it needs no screen). The server's `classification` and
  * `exposure` decide which: nothing here names a tool.
  */
-function makeExecute(tool: LiveToolDescriptor): (args: Record<string, unknown>, options: { signal: AbortSignal }) => Promise<unknown> {
+/** Chrome 156.0.8078.74 calls `execute(args)` with no second argument; later builds pass `{ signal }`. */
+const NEVER_ABORTS = new AbortController().signal;
+const callSignal = (options?: { signal?: AbortSignal }) => options?.signal ?? NEVER_ABORTS;
+
+function makeExecute(tool: LiveToolDescriptor): (args: Record<string, unknown>, options?: { signal?: AbortSignal }) => Promise<unknown> {
   // Every refusal and failure is RETURNED as `{ error: { code, message } }`: Chrome 154 replaces a thrown error with a
   // generic "Tool was executed but the invocation failed", so the agent would never read what to do next (L4).
   const kind = executionKind(tool);
@@ -796,7 +800,7 @@ function makeExecute(tool: LiveToolDescriptor): (args: Record<string, unknown>, 
         executeFormStandIn({
           tool,
           args: args ?? {},
-          signal: options.signal,
+          signal: callSignal(options),
           runtime: pageRegistry(),
           autoOpen: autoOpen(),
           // The form's own submit path, with this agent call's identity: `toolcancel` withdraws its card like any other.
@@ -805,14 +809,14 @@ function makeExecute(tool: LiveToolDescriptor): (args: Record<string, unknown>, 
       );
   }
   if (kind === 'server') {
-    return (args, options) => trackCall(tool.name, (call) => executeServerTool(() => callWithGrant(tool.name, args, 'imperative', options?.signal, call)));
+    return (args, options) => trackCall(tool.name, (call) => executeServerTool(() => callWithGrant(tool.name, args ?? {}, 'imperative', callSignal(options), call)));
   }
   return (args, options) =>
     trackCall(tool.name, (call) =>
       executePageTool({
         tool,
-        args,
-        signal: options.signal,
+        args: args ?? {},
+        signal: callSignal(options),
         runtime: pageRegistry(),
         autoOpen: autoOpen(),
         serverCall: (signal) => {

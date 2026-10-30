@@ -352,6 +352,19 @@ describe('page tools through the served bridge bundle', () => {
     }
   });
 
+  // Chrome 156.0.8078.74 calls execute(args) with no options object: open_tab failed with
+  // "Cannot read properties of undefined (reading 'signal')".
+  test('a tool runs when Chrome passes no options to execute', async () => {
+    const { registered, win } = await bootBridge({ tools: GRANT, expectRegistered: 3 });
+    const registry = (win as any).__wilsonPageTools;
+    registry.setActiveTab('overview');
+    mountHandler(registry, 'open_tab', 'global', async (args) => ({ tab: args.tab }));
+    await until(() => registered.has('open_tab'));
+    expect(await (registered.get('open_tab')!.execute as any)({ tab: 'transactions' })).toEqual({ tab: 'transactions' });
+    const search = (await (registered.get('search_transactions')!.execute as any)({ query: 'groceries' })) as any;
+    expect(search?.error).toBeUndefined();
+  });
+
   test('switching tabs registers and unregisters nothing (clients that cached the list stay right)', async () => {
     const { registered, win, changeLog } = await bootBridge({ tools: GRANT, expectRegistered: 3 });
     const registry = (win as any).__wilsonPageTools;
