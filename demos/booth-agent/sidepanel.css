@@ -172,3 +172,21 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid var(--green
 .controls button, .ask button { padding: 5px 12px; font-size: 17px; }
 .ask input { padding: 6px 10px; font-size: 18px; }
 .footer-line { font-size: 13px; margin-top: 4px; }
+
+/* Three-step guide: the lit step is what the person does next. */
+.steps { list-style: none; margin: 0 0 10px; padding: 0; display: grid; gap: 6px; counter-reset: s; }
+.steps li { counter-increment: s; display: grid; grid-template-columns: 34px 1fr; column-gap: 10px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line); color: var(--muted); }
+.steps li::before { content: counter(s); grid-row: span 2; align-self: center; width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; font-weight: 800; border: 2px solid var(--line); }
+.steps li b { font-size: 19px; }
+.steps li span { font-size: 15px; }
+.steps li em { font-style: normal; font-weight: 700; color: var(--text); }
+.steps li.done::before { content: '✓'; border-color: var(--green); color: var(--green); }
+.steps li.current { border-color: var(--green); color: var(--text); background: rgba(34, 197, 94, 0.08); }
+.steps li.current::before { background: var(--green); border-color: var(--green); color: #04130a; }
+#step3.current { border-color: var(--amber); background: var(--amber-dim); animation: pulse 1.6s ease-in-out infinite; }
+#step3.current::before { background: var(--amber); border-color: var(--amber); }
+.legend { font-weight: 400; font-size: 14px; color: var(--muted); margin-left: 6px; }
+.chip.mini { font-size: 12px; padding: 0 6px; }
+.empty { text-align: center; max-width: 34ch; }
+.empty-big { font-size: 22px; color: var(--text); margin-bottom: 6px; }
+.empty p { margin: 0 0 8px; font-size: 17px; }

@@ -110,7 +110,8 @@ function renderChips(tools) {
     if (until > now) box.append(el('span', 'chip gone', name));
     else state.goneUntil.delete(name);
   }
-  if (!tools.length && !box.childElementCount) box.append(el('span', 'chip none', 'none granted in this tab'));
+  if (!tools.length && !box.childElementCount) box.append(el('span', 'chip none', 'Nothing yet: grant tools in Wilson (step 1)'));
+  renderSteps();
   $('chipsNote').textContent = tools.length ? `(${tools.length})` : '';
 }
 
@@ -228,8 +229,9 @@ function onEvent(ev, ctx) {
       break;
     }
     case 'waiting': {
-      const row = addRow('waiting', '⏸ Waiting for you to approve or reject in Wilson');
+      const row = addRow('waiting', '⏸ Waiting for you: look at the card in Wilson, then hold Approve or click Reject');
       tl.waitingRows.set(`${ev.step}:${ev.name}`, row);
+      renderSteps();
       break;
     }
     case 'result': {
@@ -237,6 +239,7 @@ function onEvent(ev, ctx) {
       if (w) {
         w.classList.add('done');
         tl.waitingRows.delete(`${ev.step}:${ev.name}`);
+        renderSteps();
       }
       const r = ev.result;
       const outcome = r && typeof r === 'object' && typeof r.outcome === 'string' ? r.outcome : null;
@@ -282,8 +285,22 @@ function renderVerdict(check, run) {
 
 // --- running -----------------------------------------------------------------------------------------------
 
+/** The three-step guide at the top: done, current (lit) or upcoming. */
+function renderSteps() {
+  const granted = state.lastTools.length > 0;
+  const waiting = tl.waitingRows.size > 0;
+  const current = !granted ? 1 : waiting ? 3 : 2;
+  for (const n of [1, 2, 3]) {
+    const li = $(`step${n}`);
+    li.classList.toggle('done', n < current || (n === 1 && granted));
+    li.classList.toggle('current', n === current);
+    li.classList.toggle('busy', n === 2 && state.busy && !waiting);
+  }
+}
+
 function setBusy(busy) {
   state.busy = busy;
+  queueMicrotask(renderSteps);
   $('stopBtn').disabled = !busy;
   $('runBtn').disabled = busy;
   $('clearBtn').disabled = busy;

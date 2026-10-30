@@ -8,9 +8,14 @@
 </head>
 <body>
   <header class="top">
+    <ol class="steps" id="steps" aria-label="How it works">
+      <li id="step1"><b>Give it tools</b><span>In Wilson: <em>Agent access</em> (bottom left) → tick tools → <em>Apply</em></span></li>
+      <li id="step2"><b>Ask</b><span>Press 1–5 below, or type a request</span></li>
+      <li id="step3"><b>You decide</b><span>A change stops at a card in Wilson: hold <em>Approve</em>, or <em>Reject</em></span></li>
+    </ol>
     <div class="target" id="target">Looking for a Wilson tab on localhost…</div>
     <div class="cloud-banner" id="cloudBanner" hidden></div>
-    <div class="chips-head">Granted tools <span class="muted" id="chipsNote"></span></div>
+    <div class="chips-head">What this agent can use <span class="muted" id="chipsNote"></span> <span class="legend"><span class="chip write mini">dashed</span> = needs your approval</span></div>
     <div class="chips" id="chips" aria-live="polite"></div>
     <div class="row mode-row">
       <div class="mode" role="radiogroup" aria-label="Mode">
@@ -45,7 +50,10 @@
 
   <main class="timeline" id="timeline" aria-live="polite">
     <div class="scripted-banner" id="scriptedBanner" hidden>SCRIPTED (NO MODEL): replaying the test case's steps</div>
-    <div class="empty" id="empty">Pick a prompt below, or type one.</div>
+    <div class="empty" id="empty">
+      <p class="empty-big">The agent's work shows up here, step by step.</p>
+      <p>It can only use the tools listed above. It can't click, type or look at the screen. When it wants to change something, Wilson shows a card and the agent waits for you.</p>
+    </div>
   </main>
 
   <footer class="bottom">
