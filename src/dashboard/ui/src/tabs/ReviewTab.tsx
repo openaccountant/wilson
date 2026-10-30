@@ -379,7 +379,7 @@ export function ReviewTab() {
   for (const e of lanes) laneCounts[e.route.lane]++;
 
   // ── Agent journey: show one review (`open_review_item`) ────────────────────
-  // The bridge registers the tool only while this tab shows, after the server confirmed the review is pending. The
+  // Registered on every tab (called elsewhere, it opens this one first); runs after the server confirmed the review is pending. The
   // handler pre-selects it in the form and says whether that really happened.
   const [preselect, setPreselect] = useState<{ id: number; nonce: number } | null>(null);
   const latest = useRef({ pending, canAct });

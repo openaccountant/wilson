@@ -459,3 +459,35 @@ describe('useDeclarativeTool ignores activations while the form is not live', ()
     expect(source).toContain("if (event.type === 'toolactivated' && infoRef.current === undefined) return;");
   });
 });
+
+describe('the hook and its stand-in (a form tool called while the form is not showing)', () => {
+  const source = readFileSync(join(import.meta.dir, '../dashboard/ui/src/agent/useDeclarativeTool.ts'), 'utf8');
+
+  test('the form never advertises its name while the bridge has the imperative stand-in registered (one name, one registration)', () => {
+    expect(source).toMatch(/const standIn = useSyncExternalStore\(subscribe, \(\) => registry\.isStandIn\(tool\)/);
+    expect(source).toMatch(/const live = info !== undefined && ready && !standIn;/);
+  });
+
+  test("the runner is registered under the tool's own tab while granted and ready, and submits as an agent's declarative submit", () => {
+    expect(source).toMatch(/registry\.registerHandler\(tool, runnerTab, /);
+    expect(source).toMatch(/agentInvoked: true,/);
+    expect(source).toMatch(/callServerTool: \(_name, params\) => callServer\(params\)/);
+    expect(source).toMatch(/afterServer: optionsRef\.current\.afterServer/);
+  });
+
+  test("a stand-in submit goes through the same routing as Chrome's: a write waits on its card, a refusal is a result", async () => {
+    let answer = null as Promise<unknown> | null;
+    const ev: SubmitEventLike = { agentInvoked: true, preventDefault: () => {}, respondWith: (p) => { answer = p; } };
+    const result = handleDeclarativeSubmit({
+      nativeEvent: ev,
+      formEl: undefined,
+      classification: 'mutating',
+      agentTouched: false,
+      toolName: 'set_budget',
+      getArgs: () => ({ category_id: 3, monthly_limit: 400 }),
+      callServerTool: async (_n, _a, opts) => ({ outcome: 'rejected', operationId: 'op1', transport: opts.transport }),
+    });
+    expect(result.route).toBe('operation');
+    expect(await answer).toEqual({ outcome: 'rejected', operationId: 'op1', transport: 'declarative' });
+  });
+});

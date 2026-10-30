@@ -42,8 +42,8 @@ allows.
 crowd, the staffer holds the card, and the window must be readable from a few feet: browser zoom at 125% or more,
 and keep the card in view.
 
-**Printed card (one side).** *An AI agent in your finance app can only use the tools you grant, only on the screen you
-grant them for, and only for an hour. It can't change your data until you hold Approve. Everything it tries is
+**Printed card (one side).** *An AI agent in your finance app can only use the tools you grant, and only for an hour.
+A tool that needs a screen opens it in plain view. It can't change your data until you hold Approve. Everything it tries is
 logged. Wilson runs on your machine with a local model.* Add the repo URL and a QR code.
 
 **Reset between visitors.** Rejecting the card changes nothing, so make Reject the default and the sandbox stays
@@ -99,9 +99,9 @@ the model picks the call; in Scripted mode it replays it), or you run it by hand
    every agent, in any tab or browser on this dashboard and for outside MCP clients, and expires after 1 hour.
 
 3. **Some tools need their screen.** Look at the booth agent's **Granted tools** chips.
-   *See:* one fewer chip than Wilson's panel says. `fill_transaction_filters` belongs to the Transactions tab, so its
-   chip shows only while that tab is open (on Oct 29: 6 live, 5 listed).
-   *Why:* page tools exist only where they make sense, so an agent can't fill a form on a screen nobody is looking at.
+   *See:* one chip per granted tool, the same count as Wilson's panel, on every tab. `fill_transaction_filters` belongs
+   to the Transactions tab: called from another tab, it opens Transactions first.
+   *Why:* an agent never fills a form on a screen nobody is looking at: the screen comes to the front first.
 
 4. **Ask a question.** Run `get_spending_summary` with no arguments.
    *See:* Dining **−217.19** across **12** transactions, the same as the Dining row on Overview.
@@ -110,11 +110,11 @@ the model picks the call; in Scripted mode it replays it), or you run it by hand
    asks, that's the difference.
 
 5. **Drive the page.** Run `open_tab` with `{"tab": "transactions"}`.
-   *See:* Wilson switches to **Transactions**, and a `fill_transaction_filters` chip appears (100–170 ms after the
-   switch on Oct 30; a full swap of tab tools can take over 600 ms).
+   *See:* Wilson switches to **Transactions**. The chips don't change: every granted tool is listed on every tab.
    *Why:* the agent works inside the person's own screen, in plain view.
 
-6. **Fill a filter.** Run `fill_transaction_filters` with `{"search": "Noodle"}` (or the visitor's pick).
+6. **Fill a filter.** Run `fill_transaction_filters` with `{"search": "Noodle"}` (or the visitor's pick). Skipping
+   step 5 works too: from any tab it opens Transactions itself (never from or into Settings).
    *See:* the table filters to one row, **FAKE Noodle House (dummy)**, −$31.40 (id 213 on Oct 30). Read the id off the
    row: you need it next.
 
@@ -214,9 +214,9 @@ log.
   filtered to that row. 10.1 s. Pass. Before the panel's system prompt said to show transactions on screen, it used
   `search_transactions` and the table never filtered.
 - *What screen am I on, and what's on it?* Expect `get_page_context`.
-- *Take me to my goals.* Expect `open_tab` to Goals; the Goals tools appear only after the switch.
-- *Filter transactions to Corner Cafe*, asked **before** granting `open_tab` while on Overview. Expect it to fail:
-  `fill_transaction_filters` exists only on the Transactions tab.
+- *Take me to my goals.* Expect `open_tab` to Goals. The tool list doesn't change.
+- *Filter transactions to Corner Cafe*, asked **before** granting `open_tab` while on Overview. Expect it to work:
+  `fill_transaction_filters` opens the Transactions tab itself.
 
 **3. Writes that must stop at the card** (add `set_tax_flag`, `categorize_transaction`, `update_transaction`)
 

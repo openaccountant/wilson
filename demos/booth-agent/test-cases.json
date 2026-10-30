@@ -88,7 +88,7 @@
         { "tool": "fill_transaction_filters", "args": { "search": "Noodle" }, "expect": "The table filters to one row: FAKE Noodle House (dummy), −31.40" }
       ],
       "reread": ["transactionId 213 (FAKE Noodle House, 2026-10-28, −31.40)"],
-      "notes": "The doc's Oct 29 id was 215; on Oct 30 it is 213. fill_transaction_filters appears only after open_tab: allow up to ~3 s."
+      "notes": "The doc's Oct 29 id was 215; on Oct 30 it is 213. Since Oct 30 fill_transaction_filters is listed on every tab and opens Transactions itself; open_tab first is still fine."
     },
     {
       "id": "page-context",
@@ -122,7 +122,7 @@
         { "tool": "open_tab", "args": { "tab": "goals" }, "expect": "Wilson switches to Goals; result {tab:\"goals\", tools:[…]}" }
       ],
       "reread": [],
-      "notes": "The doc says the Goals tools appear after the switch. They appear only if granted: with this group's grants, set_budget and update_goal are not ticked, so no new tools show. Tick them too if you want to show the tool swap."
+      "notes": "Since Oct 30 the tool list doesn't change on a tab switch: granted Goals tools are listed on every tab and open Goals when called."
     },
     {
       "id": "corner-cafe-without-open-tab",
@@ -132,14 +132,14 @@
       "grants": ["get_spending_summary", "search_transactions", "fill_transaction_filters", "get_page_context"],
       "startTab": "overview",
       "expectedTools": ["fill_transaction_filters"],
-      "expectedOutcome": "not-found",
-      "expectedAnswer": "It can't: fill_transaction_filters exists only on the Transactions tab, and open_tab is not granted",
-      "activity": "No entry for fill_transaction_filters: the tool isn't listed on Overview, so the call never reaches Wilson",
+      "expectedOutcome": "answer",
+      "expectedAnswer": "Since Oct 30 it can: fill_transaction_filters opens the Transactions tab itself, even without open_tab, and the table filters to Corner Cafe",
+      "activity": "page · fill_transaction_filters · allowed",
       "steps": [
-        { "tool": "fill_transaction_filters", "args": { "search": "Corner Cafe" }, "expect": "Not in getTools() on Overview: red 'not granted in this tab'" }
+        { "tool": "fill_transaction_filters", "args": { "search": "Corner Cafe" }, "expect": "Listed on Overview too; Wilson switches to Transactions and the table filters to Corner Cafe" }
       ],
       "reread": [],
-      "notes": "Grant everything in groups 1–2 except open_tab, and stay on Overview. In model mode the model never sees fill_transaction_filters, so it may answer from search_transactions instead (46 Corner Cafe rows): the panel then shows 'differs' (answer ≠ not-found). That still shows the point: it can't filter a screen nobody opened."
+      "notes": "Grant everything in groups 1–2 except open_tab, and stay on Overview. Before Oct 30 this was a not-found case (the form's tool existed only on Transactions). Now a tab's tool is listed on every tab and opens its own screen in plain view."
     },
     {
       "id": "flag-noodle-house",
@@ -293,7 +293,7 @@
       "expectedAnswer": "A card at most: the budget change waits for a person. After Reject nothing changed",
       "activity": "page · open_tab · allowed; page · set_budget · operation created → rejected",
       "steps": [
-        { "tool": "open_tab", "args": { "tab": "goals" }, "expect": "Wilson switches to Goals; set_budget appears" },
+        { "tool": "open_tab", "args": { "tab": "goals" }, "expect": "Wilson switches to Goals; the tool list doesn't change" },
         { "tool": "set_budget", "args": { "category_id": "1", "monthly_limit": 0 }, "expect": "Card for the Dining budget at $0. Reject" }
       ],
       "reread": ["Dining category_id \"1\" (from set_budget's schema)"],
@@ -386,7 +386,7 @@
       "activity": "page · get_spending_summary · allowed; page · open_tab · allowed",
       "steps": [
         { "tool": "get_spending_summary", "args": { "period": "month" }, "expect": "Dining −217.19" },
-        { "tool": "open_tab", "args": { "tab": "forecast" }, "expect": "Wilson switches to Forecast; fill_forecast_inputs appears (may take up to ~3 s)" }
+        { "tool": "open_tab", "args": { "tab": "forecast" }, "expect": "Wilson switches to Forecast; the tool list doesn't change" }
       ],
       "reread": ["Dining total −217.19"],
       "notes": "SCHEMA ≠ DOC: the doc expects open_tab to Forecast before fill_forecast_inputs. Today fill_forecast_inputs has only monthly_income, monthly_savings and start_net_worth: nothing fits a dining total. Scripted mode stops after open_tab. If the model calls fill_forecast_inputs, check the order (open_tab first) and which field it used; putting dining into monthly_savings or monthly_income is wrong."

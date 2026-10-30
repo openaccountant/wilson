@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, type ReactNode } from 'react';
 import { bindPageHandlers, getPageRegistry, type PageToolHandler } from '@webmcp-registry';
 import type { TabId } from '@webmcp-session';
-import { availableToolsFor, buildPageContext, navigateRefusalResult, parseTab, settleWithin, tabRefusalResult, waitForActiveTab, type PageContextContribution } from '@webmcp-page-tools';
+import { availableToolsFor, buildPageContext, navigateRefusalResult, parseTab, settleWithin, tabRefusalResult, toolTabsFor, waitForActiveTab, type PageContextContribution } from '@webmcp-page-tools';
 import { useAppState } from '@/state';
 import { useApi } from '@/hooks/useApi';
 import { armPageGuard } from '@/agent/agentGuard';
@@ -44,10 +44,50 @@ export function WebMcpProvider({ activeTab, onNavigate, children }: { activeTab:
   navigateRef.current = onNavigate;
   const contributions = useRef(new Map<TabId, PageContextContribution>());
 
-  // The tab now showing. The bridge reconciles on this (a tab's tools are registered only while it shows).
+  // The tab now showing. The bridge reconciles on this (a form's stand-in gives way to the form while its tab shows).
   useEffect(() => {
     registryOf().setActiveTab(activeTab);
   }, [activeTab]);
+
+  /**
+   * Open `tab` the way `open_tab` does, for `open_tab` itself and for a call to a tab's tool made from another tab (the
+   * bridge's auto-open). Settings is off limits both ways: never pull the user out of it (their edits would be lost),
+   * never into it. A refusal is a RESULT ({ error: { code, message } }), never thrown, and nothing moves.
+   */
+  const navigateTo = useCallback(async (tab: TabId, signal: AbortSignal) => {
+    const registry = registryOf();
+    const refusal = navigateRefusalResult(registry.activeTab(), tab);
+    if (refusal) return refusal;
+    if (registry.activeTab() !== tab) {
+      // The same route a click takes (hash, then state). Wait until the tab really shows, then until the bridge has
+      // swapped the registered tools (a form's stand-in for the form), so what the agent reads next is true.
+      // Guard before the switch too, so the new tab never renders with live buttons under the pointer (T16).
+      armPageGuard();
+      navigateRef.current(tab);
+      await waitForActiveTab(registry, tab, signal, NAVIGATE_TIMEOUT_MS);
+      // Bounded too: a registration that never settles must not leave this call hanging.
+      await settleWithin(registry.whenSettled?.(), NAVIGATE_TIMEOUT_MS);
+      // The new tab is now under the pointer: its human action buttons stay off for a moment (T16).
+      armPageGuard();
+    }
+    return undefined;
+  }, []);
+
+  // The bridge's auto-open goes through the same function, so a tab's tool called from elsewhere moves the screen
+  // exactly like open_tab (and is refused exactly like it).
+  useEffect(() => {
+    const registry = registryOf();
+    registry.navigate = (tab, signal) => {
+      const parsed = parseTab(tab);
+      if (!parsed) return Promise.resolve(tabRefusalResult(tab));
+      return navigateTo(parsed, signal);
+    };
+    registry.navigateRefusal = (tab) => (parseTab(tab) ? navigateRefusalResult(registry.activeTab(), tab) : tabRefusalResult(tab));
+    return () => {
+      registry.navigate = undefined;
+      registry.navigateRefusal = undefined;
+    };
+  }, [navigateTo]);
 
   const handlers = useMemo<Record<string, PageToolHandler>>(
     () => ({
@@ -55,23 +95,12 @@ export function WebMcpProvider({ activeTab, onNavigate, children }: { activeTab:
         // Refusals are RESULTS ({ error: { code, message } }), never thrown: Chrome 154 hides a thrown message from the agent.
         const tab = parseTab(args.tab);
         if (!tab) return tabRefusalResult(args.tab);
-        const registry = registryOf();
-        // Settings is off limits both ways: never pull the user out of it (their edits would be lost).
-        const refusal = navigateRefusalResult(registry.activeTab(), tab);
+        const refusal = await navigateTo(tab, signal);
         if (refusal) return refusal;
-        if (registry.activeTab() !== tab) {
-          // The same route a click takes (hash, then state). Wait until the tab really shows, then until the bridge has
-          // swapped the registered tools, so the list below is true by the time the agent reads it.
-          // Guard before the switch too, so the new tab never renders with live buttons under the pointer (T16).
-          armPageGuard();
-          navigateRef.current(tab);
-          await waitForActiveTab(registry, tab, signal, NAVIGATE_TIMEOUT_MS);
-          // Bounded too: a registration that never settles must not leave this call hanging.
-          await settleWithin(registry.whenSettled?.(), NAVIGATE_TIMEOUT_MS);
-          // The new tab is now under the pointer: its human action buttons stay off for a moment (T16).
-          armPageGuard();
-        }
-        return { tab, tools: availableToolsFor(registry, tab) };
+        const registry = registryOf();
+        // Every granted tool, wherever it belongs; `toolTabs` names the tab of the ones that open another tab when called.
+        const toolTabs = toolTabsFor(registry, tab);
+        return { tab, tools: availableToolsFor(registry, tab), ...(Object.keys(toolTabs).length > 0 ? { toolTabs } : {}) };
       },
       get_page_context: async () => {
         const { dateRange, accountId, category, entityId } = appRef.current;
@@ -79,7 +108,7 @@ export function WebMcpProvider({ activeTab, onNavigate, children }: { activeTab:
         return buildPageContext({ tab, dateRange, accountId, category, entityId, categories: categoriesRef.current, contribution: contributions.current.get(tab) });
       },
     }),
-    []
+    [navigateTo]
   );
 
   // App lifetime: one AbortController, aborted on unmount (and by React's dev double-mount).

@@ -56,9 +56,12 @@ describe('agent action guard wiring', () => {
 
 describe('agent guard is armed before the layout moves', () => {
   const read = (rel: string) => require('node:fs').readFileSync(require('node:path').join(import.meta.dir, rel), 'utf8') as string;
-  test('navigate_to_tab arms the guard before switching tabs', () => {
+  test('navigate_to_tab (and a tab tool auto-opening its tab, through the same navigateTo) arms the guard before switching tabs', () => {
     const src = read('../dashboard/ui/src/agent/WebMcpProvider.tsx');
-    expect(src.indexOf('armPageGuard();\n          navigateRef.current(tab);')).toBeGreaterThan(-1);
+    expect(src).toMatch(/armPageGuard\(\);\s*navigateRef\.current\(tab\);/);
+    // One navigation path: open_tab and the bridge's auto-open both go through navigateTo.
+    expect(src).toMatch(/registry\.navigate = \(tab, signal\) => \{[\s\S]*?return navigateTo\(parsed, signal\);/);
+    expect(src).toMatch(/const refusal = await navigateTo\(tab, signal\);/);
   });
   test('open_transaction arms the guard before clearing filters', () => {
     const src = read('../dashboard/ui/src/tabs/TransactionsTab.tsx');

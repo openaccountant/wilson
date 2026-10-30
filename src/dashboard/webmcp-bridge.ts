@@ -43,6 +43,8 @@ import {
   createOperationLedger,
   createReconcileScheduler,
   endChromeCall,
+  executeFormStandIn,
+  executionKind,
   executePageTool,
   executeServerTool,
   grantForCall,
@@ -54,6 +56,9 @@ import {
   sessionChangeFromEvent,
   sessionChangeFromStorage,
   staleGrantRefusal,
+  standInNames,
+  waitUntil,
+  type AutoOpen,
   type AgentCall,
   type ChromeCallEnd,
   type LiveToolDescriptor,
@@ -755,15 +760,51 @@ function pageRegistry() {
   return getPageRegistry(window as unknown as Parameters<typeof getPageRegistry>[0]);
 }
 
+/** How long a call that opened a tab waits for that tab's handler (or a form's runner, which waits for its option lists). */
+const HANDLER_WAIT_MS = 5000;
+
+/**
+ * A call to a tab's tool from another tab opens that tab through React's own navigation (the page registry's `navigate`,
+ * the same route `open_tab` takes, refusals included), then waits for the handler the tab mounts.
+ */
+function autoOpen(): AutoOpen {
+  const registry = pageRegistry();
+  return {
+    refusal: (tab) => registry.navigateRefusal?.(tab),
+    open: async (tab, signal) => {
+      if (!registry.navigate) return { error: { code: 'unavailable', message: `The ${tab} tab cannot be opened from here right now. Reload the page.` } };
+      return registry.navigate(tab, signal);
+    },
+    waitForHandler: (name, signal) => waitUntil((fn) => registry.subscribe(fn), () => registry.getHandler(name) !== undefined, signal, HANDLER_WAIT_MS),
+  };
+}
+
 /**
  * What a registered tool does when the agent calls it. A page tool is authorized by the server first and then run by
- * the tab's own handler (a React component registered it in the page registry); every other tool is one server call.
- * The server's `classification` decides which: nothing here names a tool.
+ * the tab's own handler (a React component registered it in the page registry), after opening its tab if another one
+ * shows. A declarative tool registered here is its form's stand-in: it opens the form's tab and submits through the
+ * form's runner. Every other tool is one server call, on any tab (it needs no screen). The server's `classification` and
+ * `exposure` decide which: nothing here names a tool.
  */
 function makeExecute(tool: LiveToolDescriptor): (args: Record<string, unknown>, options: { signal: AbortSignal }) => Promise<unknown> {
   // Every refusal and failure is RETURNED as `{ error: { code, message } }`: Chrome 154 replaces a thrown error with a
   // generic "Tool was executed but the invocation failed", so the agent would never read what to do next (L4).
-  if (tool.classification !== 'page') {
+  const kind = executionKind(tool);
+  if (kind === 'stand-in') {
+    return (args, options) =>
+      trackCall(tool.name, (call) =>
+        executeFormStandIn({
+          tool,
+          args: args ?? {},
+          signal: options.signal,
+          runtime: pageRegistry(),
+          autoOpen: autoOpen(),
+          // The form's own submit path, with this agent call's identity: `toolcancel` withdraws its card like any other.
+          callServer: (params, signal) => callWithGrant(tool.name, params, 'declarative', signal, call),
+        })
+      );
+  }
+  if (kind === 'server') {
     return (args, options) => trackCall(tool.name, (call) => executeServerTool(() => callWithGrant(tool.name, args, 'imperative', options?.signal, call)));
   }
   return (args, options) =>
@@ -773,6 +814,7 @@ function makeExecute(tool: LiveToolDescriptor): (args: Record<string, unknown>, 
         args,
         signal: options.signal,
         runtime: pageRegistry(),
+        autoOpen: autoOpen(),
         serverCall: (signal) => {
           const grant = grantForCall(tool.name, grantIdByTool, lastGrantIdByTool);
           if (!grant) return Promise.reject(revokedToolError(tool.name));
@@ -799,8 +841,10 @@ function makeExecute(tool: LiveToolDescriptor): (args: Record<string, unknown>, 
 let liveTools: LiveToolDescriptor[] = [];
 
 /**
- * Make the registered tools match the live set for the tab that is showing: abort what is no longer wanted (a revoked
- * grant, the kill switch, the previous tab's tools), register what is new. Runs from `scheduler` only, one pass at a time.
+ * Make the registered tools match the live set: abort what is no longer wanted (a revoked grant, the kill switch, a
+ * form's stand-in once the form shows), register what is new (a form's stand-in once the form is gone). Then tell the
+ * forms which stand-ins are registered: a form advertises itself only once its stand-in is gone. Runs from `scheduler`
+ * only, one pass at a time.
  */
 async function reconcileRegistrations(): Promise<void> {
   const modelContext = document.modelContext;
@@ -819,6 +863,7 @@ async function reconcileRegistrations(): Promise<void> {
     // or a change (returns an operation to wait on while the user answers the card). Nothing here classifies.
     makeExecute,
   });
+  registry.setStandIns(standInNames(liveTools, registeredTools.keys()));
 }
 
 /** A tab change (unmount, mount, active tab) lands as three registry notifications: one pass, 50 ms later. */
@@ -902,8 +947,8 @@ async function syncRegisteredTools(): Promise<void> {
   // Forms first: they need the live set even where the browser has no `modelContext` to register with.
   publishLiveSet(tools);
 
-  // Only the tools the server marks imperative are registered, and a tab's tools only while the tab shows. A
-  // declarative tool is exposed by its form alone, so no name is ever registered both ways.
+  // Every live tool is registered on every tab. A declarative tool is exposed by its form while the form shows and by
+  // its imperative stand-in everywhere else, never both at once.
   await scheduler.flush();
 }
 

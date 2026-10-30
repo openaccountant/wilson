@@ -7,15 +7,20 @@
  *  - `reconcile`: given the tool names the server says this tab may use and the
  *    names currently registered with `document.modelContext`, which to
  *    register and which to abort;
- *  - `registerLiveTools`: do that reconcile against `registerTool`, for the
- *    tools the server marks `imperative` only. A `declarative` tool is exposed by
- *    its form and never registered here, so no name is ever registered both ways.
- *    A tab's tools (the server's `surface`) are registered only while that tab
- *    shows, and a page tool only while React has a handler mounted for it, so
- *    switching tabs aborts one tab's registrations and adds the next tab's in a
- *    single pass (`desiredTools`, `createReconcileScheduler`);
+ *  - `registerLiveTools`: do that reconcile against `registerTool`. Every live
+ *    tool is registered on every tab (clients cache the tool list and never
+ *    re-read it after `open_tab`). A tab's tool (the server's `surface`) called
+ *    from another tab opens that tab first. A `declarative` tool is exposed by its
+ *    form while the form shows; everywhere else an imperative stand-in with the
+ *    same name, description and schema is registered instead, and it is
+ *    unregistered before the form advertises itself, so no name is ever
+ *    registered both ways at once (`desiredTools`, `createReconcileScheduler`);
  *  - `executePageTool`: what a registered page tool does when called: the server
- *    authorizes it, then the tab's own handler does the visible work and answers;
+ *    authorizes it, the tab opens if it is not showing, then the tab's own handler
+ *    does the visible work and answers;
+ *  - `executeFormStandIn`: what a declarative tool's stand-in does: open the
+ *    form's tab, then submit through the form's own runner (the same submit path
+ *    an agent's declarative submit takes: card, outcome, page update);
  *  - `callServerTool`: send one call to the server's single tool endpoint
  *    (`POST /api/mcp/call`) and turn the answer into what an agent's
  *    `execute` returns: data for a read, or the polled outcome of a change that
@@ -86,24 +91,53 @@ export interface RegistrableTool {
   execute: (args: Record<string, unknown>, options: { signal: AbortSignal }) => Promise<unknown>;
 }
 
-/** Where the tab is right now: which tab shows, and whether React has mounted a handler for a page tool. */
+/** Where the tab is right now: which tab shows, and whether React has mounted a handler (or a form's runner) for a tool. */
 export interface RegistrationView {
   activeTab?: string;
-  /** Without it no page tool is wanted: a page tool with nothing to run would only mislead the agent. */
+  /**
+   * The registry's `getHandler(name) !== undefined`: a global page tool's handler, a tab page tool's handler on the tab
+   * that shows, or a declarative form's runner while that form shows. Without it no global page tool is wanted (it
+   * would have nothing to run), and every declarative tool gets its stand-in.
+   */
   hasHandler?: (name: string) => boolean;
 }
 
+/** The one tab a tool belongs to, or undefined for a global one (also a descriptor from a server that sends no surface). */
+export function tabOf(surface: LiveToolDescriptor['surface']): string | undefined {
+  return surface !== undefined && surface !== 'global' ? surface.tab : undefined;
+}
+
 /**
- * The tools that should be registered right now: live (the server listed them, so granted, policy not Off, access
- * on) and `imperative`, on this surface (global, or the tab that shows), and, for a page tool, with a handler mounted.
+ * The tools that should be registered right now, on whichever tab shows: every live one (the server listed it, so
+ * granted, policy not Off, access on), except
+ *  - a global page tool with no handler mounted (nothing would run it);
+ *  - a declarative tool whose form is showing (its runner is mounted on the active tab): the form exposes it itself,
+ *    and its imperative stand-in must be gone first.
+ * A tab's page tool is wanted on every tab: called from elsewhere, it opens its tab and waits for the handler there.
  */
 export function desiredTools(tools: LiveToolDescriptor[], view: RegistrationView): LiveToolDescriptor[] {
   return tools.filter((t) => {
-    if (t.exposure !== 'imperative') return false;
-    if (t.surface !== undefined && t.surface !== 'global' && t.surface.tab !== view.activeTab) return false;
-    if (t.classification === 'page' && view.hasHandler?.(t.name) !== true) return false;
+    if (t.exposure === 'declarative') return view.hasHandler?.(t.name) !== true;
+    if (t.classification === 'page' && tabOf(t.surface) === undefined && view.hasHandler?.(t.name) !== true) return false;
     return true;
   });
+}
+
+/**
+ * How a registered tool runs when called: `stand-in` (a declarative tool's imperative stand-in: open the form's tab,
+ * submit through the form), `page` (server authorizes, then the tab's handler runs, after opening its tab), or
+ * `server` (one server call, on whatever tab shows: a read like list_interactions needs no screen, so it never moves
+ * the user's). From the server's `exposure` and `classification` only.
+ */
+export function executionKind(tool: Pick<LiveToolDescriptor, 'exposure' | 'classification'>): 'stand-in' | 'page' | 'server' {
+  if (tool.exposure === 'declarative') return 'stand-in';
+  return tool.classification === 'page' ? 'page' : 'server';
+}
+
+/** The declarative tools among `registered` (their stand-ins are registered): what the page registry's `setStandIns` gets. */
+export function standInNames(tools: LiveToolDescriptor[], registered: Iterable<string>): string[] {
+  const declarative = new Set(tools.filter((t) => t.exposure === 'declarative').map((t) => t.name));
+  return [...registered].filter((name) => declarative.has(name)).sort();
 }
 
 export interface RegisterLiveToolsDeps extends RegistrationView {
@@ -117,7 +151,8 @@ export interface RegisterLiveToolsDeps extends RegistrationView {
   /**
    * Whether an agent call to `name` is running right now. Chrome cancels a running call when its tool is unregistered
    * ('Tool execution cancelled, since tool definition was updated'), so a tool that is still LIVE but only fell out of
-   * view (another tab showing, a handler remounting) keeps its registration until the call settles. A tool the server no
+   * view (a stand-in whose form just mounted because the call opened its tab, a handler remounting) keeps its
+   * registration until the call settles. A tool the server no
    * longer lists (revoked, policy Off, kill switch) is always unregistered at once.
    */
   isBusy?: (name: string) => boolean;
@@ -147,7 +182,8 @@ export async function registerLiveTools(deps: RegisterLiveToolsDeps): Promise<Re
     imperative.map((t) => t.name),
     deps.registered.keys()
   );
-  const stillLive = new Set(deps.tools.filter((t) => t.exposure === 'imperative').map((t) => t.name));
+  // Still listed by the server (a declarative stand-in included): only out of view, so a running call keeps it.
+  const stillLive = new Set(deps.tools.map((t) => t.name));
   const deferred: string[] = [];
   for (const name of toAbort) {
     if (stillLive.has(name) && deps.isBusy?.(name)) {
@@ -794,7 +830,70 @@ const PAGE_OUTPUT_CAP = 1500;
 /** What the bridge needs to know about the React handlers: structurally the page registry's `getHandler` and `activeTab`. */
 export interface PageToolRuntime {
   activeTab(): string | undefined;
-  getHandler(name: string): { tab: string; signal: AbortSignal; handler: (args: Record<string, unknown>, ctx: { signal: AbortSignal; pageData?: unknown }) => Promise<unknown> } | undefined;
+  getHandler(name: string):
+    | {
+        tab: string;
+        signal: AbortSignal;
+        handler: (
+          args: Record<string, unknown>,
+          ctx: { signal: AbortSignal; pageData?: unknown; callServer?: (args: Record<string, unknown>) => Promise<unknown> }
+        ) => Promise<unknown>;
+      }
+    | undefined;
+}
+
+/** A refusal as an agent reads it. */
+export interface RefusalResult {
+  error: { code: string; message: string };
+}
+
+/**
+ * How a call to a tab's tool opens that tab when another one shows. Wired to the page registry's `navigate` (the same
+ * route `open_tab` takes) by the bridge. Refusals are results (`{ error: { code, message } }`), never thrown.
+ */
+export interface AutoOpen {
+  /** The refusal opening `tab` would get right now (the user is in Settings, or `tab` is Settings), without moving. */
+  refusal(tab: string): RefusalResult | undefined;
+  /** Open `tab`; undefined once it shows, else the refusal. */
+  open(tab: string, signal: AbortSignal): Promise<RefusalResult | undefined>;
+  /** Resolve true once `name` has a handler (the tab mounted it, the form loaded its lists), false on timeout or abort. */
+  waitForHandler(name: string, signal: AbortSignal): Promise<boolean>;
+}
+
+/** Wait until `condition()` holds, re-checking on every registry notification; false on timeout or abort. Never rejects. */
+export function waitUntil(
+  subscribe: (fn: () => void) => () => void,
+  condition: () => boolean,
+  signal: AbortSignal,
+  timeoutMs: number
+): Promise<boolean> {
+  const check = () => {
+    try {
+      return condition();
+    } catch {
+      return false;
+    }
+  };
+  if (check()) return Promise.resolve(true);
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    let unsubscribe: (() => void) | undefined;
+    let done = false;
+    const finish = (value: boolean) => {
+      if (done) return;
+      done = true;
+      unsubscribe?.();
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      resolve(value);
+    };
+    const onAbort = () => finish(false);
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    signal.addEventListener('abort', onAbort, { once: true });
+    unsubscribe = subscribe(() => {
+      if (check()) finish(true);
+    });
+  });
 }
 
 export interface ExecutePageToolOptions {
@@ -805,6 +904,8 @@ export interface ExecutePageToolOptions {
   /** The server call (grant, policy, limits, audit, pageData), with the same signal. */
   serverCall: (signal: AbortSignal) => Promise<ServerAnswer>;
   runtime: PageToolRuntime;
+  /** Open the tool's tab when another one shows. Without it, a call from another tab answers the tool's open hint. */
+  autoOpen?: AutoOpen;
 }
 
 /** One signal that aborts when any of `signals` does. */
@@ -850,12 +951,32 @@ function capPageAnswer(value: unknown): unknown {
  */
 export async function executePageTool(options: ExecutePageToolOptions): Promise<unknown> {
   return runToolSafely(async () => {
-    const { tool, runtime } = options;
+    const { tool, runtime, autoOpen } = options;
+    const target = tabOf(tool.surface);
+    // A call that would have to move the user into or out of Settings is refused before anything runs: no card, no move.
+    if (target !== undefined && autoOpen && runtime.activeTab() !== target) {
+      const refusal = autoOpen.refusal(target);
+      if (refusal) return refusal;
+    }
     const answer = await options.serverCall(options.signal);
     if (answer.type === 'value') return answer.value;
 
+    // Authorized: open the tool's tab if another one shows (checked again: the user may have moved while an Ask card
+    // was open), then wait for the handler the tab mounts.
+    if (target !== undefined && autoOpen) {
+      if (runtime.activeTab() !== target) {
+        const refusal = await autoOpen.open(target, options.signal);
+        if (refusal) return refusal;
+      }
+      if (!runtime.getHandler(tool.name)) await autoOpen.waitForHandler(tool.name, options.signal);
+      if (options.signal.aborted) throw abortError();
+    }
+
     const entry = runtime.getHandler(tool.name);
     if (!entry || entry.signal.aborted) {
+      if (target !== undefined && autoOpen) {
+        return { error: { code: 'unavailable', message: `${tool.name} is not available on the ${target} tab right now. Try again in a moment.` } };
+      }
       return { error: { code: 'tab_not_open', message: tool.openHint ?? `${tool.name} is not available on this page right now.` } };
     }
 
@@ -865,6 +986,47 @@ export async function executePageTool(options: ExecutePageToolOptions): Promise<
 
     const wrongTab = tool.surface !== undefined && tool.surface !== 'global' && runtime.activeTab() !== tool.surface.tab;
     return capPageAnswer(entry.signal.aborted || wrongTab ? markStale(result) : result);
+  });
+}
+
+export interface ExecuteFormStandInOptions {
+  tool: Pick<LiveToolDescriptor, 'name' | 'surface'>;
+  args: Record<string, unknown>;
+  /** The agent's `execute` signal. */
+  signal: AbortSignal;
+  runtime: PageToolRuntime;
+  autoOpen: AutoOpen;
+  /** The server call the form's submit makes (grant, policy, card, audit), bound to this agent call. */
+  callServer: (args: Record<string, unknown>, signal: AbortSignal) => Promise<unknown>;
+}
+
+/**
+ * What a declarative tool's imperative stand-in does (registered while its form is not showing): open the form's tab
+ * exactly as `open_tab` does, wait for the form (its runner is registered once its option lists are loaded), then submit
+ * through the form's runner: the same server call, card and page update an agent's declarative submit gets, and the same
+ * answer. The server authorizes inside that submit, as it does for the form. A refusal is a result, never thrown.
+ */
+export async function executeFormStandIn(options: ExecuteFormStandInOptions): Promise<unknown> {
+  return runToolSafely(async () => {
+    const { tool, runtime, autoOpen } = options;
+    const target = tabOf(tool.surface);
+    if (target !== undefined && runtime.activeTab() !== target) {
+      const refusal = await autoOpen.open(target, options.signal);
+      if (refusal) return refusal;
+    }
+    if (!runtime.getHandler(tool.name)) await autoOpen.waitForHandler(tool.name, options.signal);
+    if (options.signal.aborted) throw abortError();
+    const entry = runtime.getHandler(tool.name);
+    if (!entry || entry.signal.aborted) {
+      return {
+        error: {
+          code: 'form_not_available',
+          message: `The ${tool.name} form is not showing on the ${target ?? 'current'} tab right now.`,
+        },
+      };
+    }
+    const signal = joinSignals([options.signal, entry.signal]);
+    return entry.handler(options.args, { signal, callServer: (args) => options.callServer(args, signal) });
   });
 }
 

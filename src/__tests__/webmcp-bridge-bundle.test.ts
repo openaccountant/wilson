@@ -334,47 +334,38 @@ async function until(predicate: () => boolean, ms = 1000) {
 describe('page tools through the served bridge bundle', () => {
   const GRANT = ['open_tab', 'open_transaction', 'list_review_items', 'search_transactions'];
 
-  test('a tab tool is registered only while its tab shows and its handler is mounted; a global tool needs just its handler', async () => {
-    const { registered, win } = await bootBridge({ tools: GRANT, expectRegistered: 1 });
+  test('every granted tool is registered on every tab, a tab tool included; a global page tool needs just its handler', async () => {
+    const { registered, win } = await bootBridge({ tools: GRANT, expectRegistered: 3 });
     const registry = (win as any).__wilsonPageTools;
-    // The server read is global-surface: registered at once. The page tools wait for React.
-    expect([...registered.keys()].sort()).toEqual(['search_transactions']);
+    // The server reads and the tab page tool are registered at once, whatever shows. open_tab waits for React's handler.
+    expect([...registered.keys()].sort()).toEqual(['list_review_items', 'open_transaction', 'search_transactions']);
 
     registry.setActiveTab('overview');
     mountHandler(registry, 'open_tab', 'global', async () => ({ tab: 'x' }));
     await until(() => registered.has('open_tab'));
-    expect([...registered.keys()].sort()).toEqual(['open_tab', 'search_transactions']);
+    expect([...registered.keys()].sort()).toEqual(['list_review_items', 'open_tab', 'open_transaction', 'search_transactions']);
 
-    // open_transaction belongs to the Transactions tab: no handler, wrong tab, nothing.
-    registry.setActiveTab('transactions');
-    const txn = mountHandler(registry, 'open_transaction', 'transactions', async () => ({ highlighted: true }));
-    await until(() => registered.has('open_transaction'));
-    // list_review_items is a server read of the Review tab: not registered while Transactions shows.
-    expect([...registered.keys()].sort()).toEqual(['open_tab', 'open_transaction', 'search_transactions']);
-    txn.abort();
+    for (const tab of ['transactions', 'review', 'llm']) {
+      registry.setActiveTab(tab);
+      await registry.whenSettled();
+      expect([...registered.keys()].sort()).toEqual(['list_review_items', 'open_tab', 'open_transaction', 'search_transactions']);
+    }
   });
 
-  test('switching tabs changes the registered set within 100 ms', async () => {
-    const { registered, win, changeLog } = await bootBridge({ tools: GRANT, expectRegistered: 1 });
+  test('switching tabs registers and unregisters nothing (clients that cached the list stay right)', async () => {
+    const { registered, win, changeLog } = await bootBridge({ tools: GRANT, expectRegistered: 3 });
     const registry = (win as any).__wilsonPageTools;
     registry.setActiveTab('transactions');
     const mount = mountHandler(registry, 'open_transaction', 'transactions', async () => ({}));
-    await until(() => registered.has('open_transaction'));
-    expect(registered.has('open_transaction')).toBe(true);
-    expect(registered.has('list_review_items')).toBe(false);
-
-    // The tab changes: the old tab's component unmounts, then the provider says which tab shows.
+    await registry.whenSettled();
     const started = performance.now();
     mount.abort();
     registry.setActiveTab('review');
-    await until(() => registered.has('list_review_items') && !registered.has('open_transaction'));
-    const settled = changeLog.filter((c) => c.at >= started);
-    expect(registered.has('open_transaction')).toBe(false);
+    await new Promise((r) => setTimeout(r, 120));
+    await registry.whenSettled();
+    expect(changeLog.filter((c) => c.at >= started)).toEqual([]);
+    expect(registered.has('open_transaction')).toBe(true);
     expect(registered.has('list_review_items')).toBe(true);
-    const lastChange = Math.max(...settled.map((c) => c.at));
-    expect(lastChange - started).toBeLessThan(100);
-    // One pass: the old tool left and the new one arrived, nothing else moved.
-    expect(settled.map((c) => `${c.change}:${c.name}`).sort()).toEqual(['registered:list_review_items', 'unregistered:open_transaction']);
   });
 
   test('executing a page tool authorizes on the server (audited as page), then runs the handler with the server row', async () => {
@@ -411,19 +402,54 @@ describe('page tools through the served bridge bundle', () => {
     expect(ran).toBe(false);
   });
 
-  test('a call that outlives its tab returns the navigate hint instead of touching unmounted state', async () => {
-    const { registered, win } = await bootBridge({ tools: GRANT, expectRegistered: 1 });
+  test('a tab tool called from another tab opens its tab through React (as open_tab does), then answers from its handler there', async () => {
+    const { db, registered, win } = await bootBridge({ tools: GRANT, expectRegistered: 3 });
     const registry = (win as any).__wilsonPageTools;
-    registry.setActiveTab('transactions');
-    let ran = false;
-    const mount = mountHandler(registry, 'open_transaction', 'transactions', async () => { ran = true; return {}; });
-    await until(() => registered.has('open_transaction'));
-    const tool = registered.get('open_transaction')!; // an agent holding on to the tool object (Chrome keeps in-flight runs alive)
-    mount.abort();
-    registry.setActiveTab('review');
-    const out = await tool.execute({ id: 1 }, { signal: new AbortController().signal });
-    expect(out).toEqual({ error: { code: 'tab_not_open', message: "The Transactions tab is not open. Call open_tab with tab='transactions' first." } });
-    expect(ran).toBe(false);
+    const txn = db.prepare('SELECT id FROM transactions LIMIT 1').get() as { id: number };
+    registry.setActiveTab('llm');
+    const opened: string[] = [];
+    // What WebMcpProvider wires: navigate moves the tab, React then mounts the tab's handlers.
+    registry.navigateRefusal = () => undefined;
+    registry.navigate = async (tab: string) => {
+      opened.push(tab);
+      registry.setActiveTab(tab);
+      setTimeout(() => mountHandler(registry, 'open_transaction', 'transactions', async (_args, ctx) => ({ ...ctx.pageData, highlighted: true })), 10);
+      return undefined;
+    };
+    const out = (await registered.get('open_transaction')!.execute({ id: txn.id }, { signal: new AbortController().signal })) as any;
+    expect(opened).toEqual(['transactions']);
+    expect(registry.activeTab()).toBe('transactions');
+    expect(out).toMatchObject({ id: txn.id, highlighted: true });
+    expect(out.stale).toBeUndefined();
+  });
+
+  test('from Settings a tab tool answers the existing refusal result, makes no server call and moves nothing', async () => {
+    const { db, registered, win } = await bootBridge({ tools: GRANT, expectRegistered: 3 });
+    const registry = (win as any).__wilsonPageTools;
+    registry.setActiveTab('settings');
+    let navigated = 0;
+    registry.navigateRefusal = (tab: string) =>
+      registry.activeTab() === 'settings' ? { error: { code: 'user_in_settings', message: 'The user is in Settings. Ask them to leave it first.' } } : tab === 'settings' ? { error: { code: 'settings_refused', message: 'no' } } : undefined;
+    registry.navigate = async () => { navigated++; return undefined; };
+    const before = count(db, 'mcp_audit_log', "tool_name = 'open_transaction'");
+    const out = await registered.get('open_transaction')!.execute({ id: 1 }, { signal: new AbortController().signal });
+    expect(out).toEqual({ error: { code: 'user_in_settings', message: 'The user is in Settings. Ask them to leave it first.' } });
+    expect(navigated).toBe(0);
+    expect(registry.activeTab()).toBe('settings');
+    expect(count(db, 'mcp_audit_log', "tool_name = 'open_transaction'")).toBe(before);
+  });
+
+  test("a server-backed read of another tab (list_review_items) just runs: it never moves the user's screen", async () => {
+    const { registered, win } = await bootBridge({ tools: GRANT, expectRegistered: 3 });
+    const registry = (win as any).__wilsonPageTools;
+    registry.setActiveTab('overview');
+    let navigated = 0;
+    registry.navigateRefusal = () => undefined;
+    registry.navigate = async () => { navigated++; return undefined; };
+    const out = (await registered.get('list_review_items')!.execute({}, { signal: new AbortController().signal })) as any;
+    expect(out.error).toBeUndefined();
+    expect(navigated).toBe(0);
+    expect(registry.activeTab()).toBe('overview');
   });
 
   test('L3: a resync that changes nothing registers and unregisters nothing, and keeps the live info objects (no mid-call cancellation)', async () => {
@@ -444,23 +470,66 @@ describe('page tools through the served bridge bundle', () => {
     expect(notified).toBe(0);
   });
 
-  test('L3: a tab tool is not unregistered while a call to it is in flight; it is once the call settles', async () => {
-    const { registered, win } = await bootBridge({ tools: GRANT, expectRegistered: 1 });
+  test("L3: a form's stand-in is not unregistered while its call is in flight (the call opened the form's tab); it is once the call settles, and only then may the form advertise", async () => {
+    const { registered, win } = await bootBridge({ tools: ['fill_transaction_filters', 'search_transactions'], expectRegistered: 2 });
     const registry = (win as any).__wilsonPageTools;
-    registry.setActiveTab('transactions');
-    let release: (v: unknown) => void = () => {};
-    mountHandler(registry, 'open_transaction', 'transactions', () => new Promise((resolve) => { release = resolve; }));
-    await until(() => registered.has('open_transaction'));
-    const tx = (await (await bfetch(`http://localhost:${(servers[servers.length - 1] as any).port}/api/transactions?limit=1`)).json() as any[])[0];
-    const run = registered.get('open_transaction')!.execute({ id: tx.id }, { signal: new AbortController().signal });
-    await new Promise((r) => setTimeout(r, 150)); // the server authorized; the handler is now running
-    registry.setActiveTab('review'); // the view flaps away mid-call
+    registry.setActiveTab('llm');
     await registry.whenSettled();
-    expect(registered.has('open_transaction')).toBe(true); // Chrome would cancel the running call if this were unregistered
-    release({ highlighted: true });
-    expect(await run).toEqual({ highlighted: true, stale: true });
-    await until(() => !registered.has('open_transaction'));
-    expect(registered.has('open_transaction')).toBe(false); // deferred, not forgotten
+    expect(registered.has('fill_transaction_filters')).toBe(true); // the stand-in, off its tab
+    expect(registry.isStandIn('fill_transaction_filters')).toBe(true); // the form must not advertise the name too
+    let release: (v: unknown) => void = () => {};
+    let ctxSeen: any;
+    registry.navigateRefusal = () => undefined;
+    registry.navigate = async (tab: string) => {
+      registry.setActiveTab(tab);
+      // The form mounts and registers its runner: an agent's declarative submit, through the stand-in's server call.
+      mountHandler(registry, 'fill_transaction_filters', 'transactions', async (args, ctx) => {
+        ctxSeen = ctx;
+        const server = await ctx.callServer(args);
+        await new Promise((resolve) => { release = resolve; });
+        return server;
+      });
+      return undefined;
+    };
+    const tool = registered.get('fill_transaction_filters')!;
+    const run = tool.execute({ search: 'grocer' }, { signal: new AbortController().signal });
+    await until(() => ctxSeen !== undefined);
+    await new Promise((r) => setTimeout(r, 150));
+    await registry.whenSettled();
+    expect(registered.get('fill_transaction_filters')).toBe(tool); // Chrome would cancel the running call if this were unregistered
+    release(undefined);
+    const out = (await run) as any;
+    expect(out.error).toBeUndefined();
+    expect(out.total).toBe(2); // the filtered rows the form answers on its own tab
+    await until(() => !registered.has('fill_transaction_filters'));
+    expect(registered.has('fill_transaction_filters')).toBe(false); // deferred, not forgotten: the form shows now
+    expect(registry.isStandIn('fill_transaction_filters')).toBe(false); // so the form may carry its tool attributes
+  });
+
+  test('a write stand-in called from Overview opens Goals and creates the pending operation (the card); rejecting it answers rejected', async () => {
+    const { db, base, registered, win } = await bootBridge({ tools: ['set_budget', 'search_transactions'], expectRegistered: 2 });
+    const registry = (win as any).__wilsonPageTools;
+    registry.setActiveTab('overview');
+    const category = db.prepare('SELECT id FROM categories LIMIT 1').get() as { id: number };
+    registry.navigateRefusal = () => undefined;
+    registry.navigate = async (tab: string) => {
+      registry.setActiveTab(tab);
+      mountHandler(registry, 'set_budget', 'goals', async (args, ctx) => ctx.callServer(args));
+      return undefined;
+    };
+    const pending = registered.get('set_budget')!.execute({ category_id: category.id, monthly_limit: 123 }, { signal: new AbortController().signal });
+    let opId: string | undefined;
+    for (let i = 0; i < 100 && !opId; i++) {
+      const list = (await (await fetch(base + '/api/mcp/operations')).json()) as any;
+      opId = list.operations.find((o: any) => o.tool_name === 'set_budget' || o.tool === 'set_budget')?.id ?? list.operations[0]?.id;
+      if (!opId) await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(opId).toBeDefined();
+    expect(registry.activeTab()).toBe('goals');
+    await bfetch(`${base}/api/mcp/operations/${opId}/reject`, { method: 'POST' });
+    const out = (await pending) as any;
+    expect(out.operationId).toBe(opId);
+    expect(out.outcome).toBe('rejected');
   });
 
   test('the kill switch unregisters every tool, page tools included, on the next sync', async () => {

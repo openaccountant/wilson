@@ -86,7 +86,8 @@ Use Revoke all, not the kill switch: the kill switch also revokes every outside-
 
 - **403 from Ollama.** Its origin check is blocking the extension. See setup step 4. Don't trust `GET /api/tags`
   as a test: it returns 200 even when the chat request gets 403.
-- **A tool is missing right after `open_tab`.** Tab tools appear a moment after the switch. Wait a second and try
+- **A tool is missing right after `open_tab`.** Since Oct 30 every granted tool is listed on every tab (a tab's tool
+  opens its tab when called), so this should not happen. If it does, the build predates that change. Wait a second and try
   again.
 - **No card shows up.** The card only shows in a visible tab. Bring the Wilson tab to the front.
 
@@ -114,5 +115,5 @@ Findings:
   Load unpacked by hand.
 - The system Ollama returns 403 to the extension's `POST /api/chat`, while `GET /api/tags` returns 200, which is
   misleading. A throwaway server with `OLLAMA_ORIGINS` fixes it.
-- Tab tools appear 100–170 ms after `open_tab`; a full swap of tab tools can take over 600 ms.
+- Before Oct 30, tab tools appeared 100–170 ms after `open_tab`. Now the list doesn't change on a tab switch.
 - On Chrome 156, `executeTool` returns a JSON string even when the input is an object. The panel parses it.

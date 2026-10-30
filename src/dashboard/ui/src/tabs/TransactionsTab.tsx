@@ -505,7 +505,7 @@ export function TransactionsTab() {
   }, [semanticData, categoryFilter]);
 
   // ── Agent journey: open one transaction (`open_transaction`) ──────────────
-  // The bridge registers the tool only while this tab shows; the server has already authorized the call and read the
+  // The tool is registered on every tab (called elsewhere, it opens this one first); the server has already authorized the call and read the
   // row (`pageData`). The handler makes the row visible, then says whether it really is on screen.
   const [highlightedId, setHighlightedId] = useState<number | null>(null);
   const shownIds = useMemo(() => new Set((semanticActive ? semanticResults : filtered).map((t) => t.id)), [semanticActive, semanticResults, filtered]);
