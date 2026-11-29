@@ -14,10 +14,27 @@ interface OllamaTagsResponse {
   models: OllamaModel[];
 }
 
-let remoteOllamaModels: ReadonlySet<string> = new Set();
+let listed: { baseUrl: string; remote: ReadonlySet<string> } | null = null;
+
+function ollamaName(model: string): string {
+  const name = model
+    .toLowerCase()
+    .replace(/^ollama:/, '')
+    .replace(/^registry\.ollama\.ai\//, '')
+    .replace(/^library\//, '');
+  return name.slice(name.lastIndexOf('/') + 1).includes(':') ? name : `${name}:latest`;
+}
 
 export function isRemoteOllamaModel(model: string): boolean {
-  return isOllamaModelInstalled(model.replace(/^ollama:/, ''), remoteOllamaModels);
+  return listed?.remote.has(ollamaName(model)) ?? false;
+}
+
+export function ollamaModelsListedFrom(baseUrl: string | undefined): boolean {
+  return listed !== null && listed.baseUrl === baseUrl;
+}
+
+export function resetOllamaModelsForTests(): void {
+  listed = null;
 }
 
 /**
@@ -44,7 +61,7 @@ export async function listOllamaModels(): Promise<string[] | null> {
 
     const data = (await response.json()) as OllamaTagsResponse;
     const models = (data?.models ?? []).filter((m) => typeof m?.name === 'string');
-    remoteOllamaModels = new Set(models.filter((m) => m.remote_model || m.remote_host).map((m) => m.name));
+    listed = { baseUrl, remote: new Set(models.filter((m) => m.remote_model || m.remote_host).map((m) => ollamaName(m.name))) };
     return models.map((m) => m.name);
   } catch {
     // Ollama not running or unreachable

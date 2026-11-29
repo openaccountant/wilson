@@ -15,7 +15,7 @@
  */
 
 import { getProviderById, resolveProvider, type ProviderDef } from '../providers.js';
-import { isRemoteOllamaModel } from '../utils/ollama.js';
+import { isRemoteOllamaModel, ollamaModelsListedFrom } from '../utils/ollama.js';
 
 type Env = Record<string, string | undefined>;
 
@@ -118,6 +118,12 @@ export function modelLocality(model: string, env: Env = process.env): ModelLocal
 /** True only when a call to `model` stays on this machine. */
 export function isModelLocal(model: string, env: Env = process.env): boolean {
   return modelLocality(model, env).local;
+}
+
+export function enforcedModelLocality(model: string, env: Env = process.env): ModelLocality {
+  const locality = modelLocality(model, env);
+  if (!locality.local || locality.provider.id !== 'ollama') return locality;
+  return ollamaModelsListedFrom(localProviderBaseUrl('ollama', env)) ? locality : { ...locality, local: false };
 }
 
 /**

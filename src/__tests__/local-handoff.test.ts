@@ -1,4 +1,5 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
+import { listOllamaModels, resetOllamaModelsForTests } from '../utils/ollama.js';
 import { createTestDb, seedTestData } from './helpers.js';
 import { detectorFromDb } from '../training/handoff-tag.js';
 import { TAGGED, TEST_SECRET } from './handoff-test-utils.js';
@@ -211,7 +212,11 @@ describe('Q10: priorLocalTurns are dropped unless the chat provider is local', (
     if (r.ok) expect(r.value.priorLocalTurns).toEqual([{ q: 'how much on coffee?', a: 'About $12.00.' }]);
   });
 
-  test('isChatProviderLocal: local only when BOTH the provider and the model route to a local provider', () => {
+  test('isChatProviderLocal: local only when BOTH the provider and the model route to a local provider', async () => {
+    resetOllamaModelsForTests();
+    const tags = spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ models: [] }));
+    await listOllamaModels();
+    tags.mockRestore();
     expect(isChatProviderLocal({ provider: 'ollama', model: 'ollama:llama3.1' })).toBe(true);
     expect(isChatProviderLocal({ provider: 'transformers', model: 'transformers:onnx-community/Qwen3-0.6B-ONNX' })).toBe(true);
     expect(isChatProviderLocal({ provider: 'anthropic', model: 'claude-sonnet-4-5' })).toBe(false);

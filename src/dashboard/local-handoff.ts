@@ -32,7 +32,7 @@ import { z } from 'zod';
 import type { Database } from '../db/compat-sqlite.js';
 import { executeRead, getToolDef } from '../mcp/tool-catalog.js';
 import { getProviderById } from '../providers.js';
-import { isModelLocal } from '../model/locality.js';
+import { enforcedModelLocality } from '../model/locality.js';
 import { getConfiguredModel } from '../utils/config.js';
 import { ensureHandoffSecret, handoffTag } from '../training/handoff-tag.js';
 import {
@@ -119,14 +119,14 @@ function parseReadArgs(tool: string, args: Record<string, unknown>): Record<stri
 /**
  * Does the dashboard chat agent run on this device? Local only when the
  * configured provider is a local provider AND the model it will actually call
- * (routed by prefix) stays on this machine by isModelLocal: an Ollama cloud
+ * (routed by prefix) stays on this machine by enforcedModelLocality: an Ollama cloud
  * model or an OLLAMA_BASE_URL on another host is not local. Any mismatch
  * counts as cloud.
  */
 export function isChatProviderLocal(cfg: { model: string; provider: string }): boolean {
   const provider = getProviderById(cfg.provider);
   if (!provider?.isLocal) return false;
-  return isModelLocal(cfg.model);
+  return enforcedModelLocality(cfg.model).local;
 }
 
 function configuredProviderIsLocal(): boolean {
