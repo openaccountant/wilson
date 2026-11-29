@@ -9,7 +9,7 @@ import { apiErrorMessage, firstAdminBody, shouldOfferFirstAdmin, validateFirstAd
 import { clearAuthToken, notifySessionChange, writeAuthToken } from '@/lib/authSession';
 import { lockMirror } from '@/store/mirror-client';
 import { dispatchAuthSession } from '@webmcp-session';
-import { availabilityHint, catalogOptionLabel } from '@/lib/modelSetup';
+import { availabilityHint, catalogOptionLabel, isAdvancedTask, taskDescription } from '@/lib/modelSetup';
 
 const MEMORY_TYPES = ['context', 'insight', 'advice'] as const;
 
@@ -891,6 +891,7 @@ function ModelRow({ row, chatModelName, catalog, canOverride, onSave }: ModelRow
           )}
         </div>
       </div>
+      <p className="text-xs text-text-muted mt-0.5">{taskDescription(row.task)}</p>
       {missing && (
         <p className="text-xs text-amber-500 mt-1">
           {/* `command` spans render as code, like the chat's copy of the same step. */}
@@ -945,6 +946,8 @@ function ModelsSection() {
   // Machine-level capability: every row carries the same probe result.
   const webgpu = data?.tasks.some((t) => t.webgpu) ?? false;
   const chatModelName = data?.tasks.find((t) => t.task === 'chat')?.modelName ?? null;
+  // Held here (above the loading early-return) so a save's refetch doesn't remount the disclosure closed.
+  const [advancedOpen, setAdvancedOpen] = useState(false);
 
   async function handleSave(task: string, model: string | null) {
     await api('/api/models', {
@@ -953,6 +956,23 @@ function ModelsSection() {
     });
     refetch();
   }
+
+  const tasks = data?.tasks ?? [];
+  const mainRows = tasks.filter((t) => !isAdvancedTask(t.task));
+  const advancedRows = tasks.filter((t) => isAdvancedTask(t.task));
+  const advancedWarnings = advancedRows.filter(
+    (t) => t.inUse && availabilityHint(t.availability, t.model, canOverride),
+  ).length;
+  const renderRow = (row: ModelTaskRow) => (
+    <ModelRow
+      key={row.task}
+      row={row}
+      chatModelName={chatModelName}
+      catalog={data?.catalog ?? []}
+      canOverride={canOverride}
+      onSave={handleSave}
+    />
+  );
 
   // Wait for the auth answer too: it decides whether the rows get their override controls, and those change the row
   // heights, so rendering the rows first would shift everything under them when it lands.
@@ -976,27 +996,31 @@ function ModelsSection() {
           <p className="text-xs text-text-muted">
             Which AI model handles each task — and whether it runs on this device or a cloud server.
           </p>
-          <span
-            className={`text-[10px] uppercase tracking-wide font-medium px-1.5 py-0.5 rounded shrink-0 ${
-              webgpu ? 'bg-green/15 text-green' : 'bg-border-muted/50 text-text-muted'
-            }`}
-            title="Whether this machine can accelerate local model inference with WebGPU"
-          >
-            WebGPU acceleration: {webgpu ? 'available' : 'not available'}
-          </span>
         </div>
         <div className="space-y-1.5">
-          {(data?.tasks ?? []).map((row) => (
-            <ModelRow
-              key={row.task}
-              row={row}
-              chatModelName={chatModelName}
-              catalog={data?.catalog ?? []}
-              canOverride={canOverride}
-              onSave={handleSave}
-            />
-          ))}
+          {mainRows.map(renderRow)}
         </div>
+        <details className="group" open={advancedOpen} onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}>
+          <summary className="text-xs text-text-secondary cursor-pointer select-none">
+            Advanced
+            {advancedWarnings > 0 && (
+              <span className="ml-2 text-[10px] uppercase tracking-wide font-medium px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-500">
+                {advancedWarnings} model missing
+              </span>
+            )}
+          </summary>
+          <div className="space-y-1.5 mt-2">
+            {advancedRows.map(renderRow)}
+            <span
+              className={`inline-block text-[10px] uppercase tracking-wide font-medium px-1.5 py-0.5 rounded ${
+                webgpu ? 'bg-green/15 text-green' : 'bg-border-muted/50 text-text-muted'
+              }`}
+              title="Whether this machine can accelerate local model inference with WebGPU"
+            >
+              WebGPU acceleration: {webgpu ? 'available' : 'not available'}
+            </span>
+          </div>
+        </details>
         {canOverride && (
           <p className="text-xs text-text-muted">
             Model pins apply on each task's next run — no restart needed.

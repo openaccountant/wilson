@@ -15,7 +15,7 @@ import { AgentRunnerController } from '../controllers/index.js';
 import { createTestDb, ensureTestProfile } from './helpers.js';
 import { handleChatMessage, initChatSession } from '../dashboard/chat.js';
 import { saveConfig, setSetting } from '../utils/config.js';
-import { availabilityHint, catalogOptionLabel, pointsToModelSettings, MODELS_SETTINGS_LABEL } from '../dashboard/ui/src/lib/modelSetup.js';
+import { availabilityHint, catalogOptionLabel, isAdvancedTask, taskDescription, pointsToModelSettings, MODELS_SETTINGS_LABEL } from '../dashboard/ui/src/lib/modelSetup.js';
 
 /**
  * Fresh install, configured local model not pulled in Ollama (#182, #189):
@@ -294,5 +294,13 @@ describe('catalogOptionLabel (#196)', () => {
   test('installed local and cloud models show the plain name', () => {
     expect(catalogOptionLabel({ ...base, cached: true, id: 'ollama:m', displayName: 'M', provider: 'ollama' })).toBe('M');
     expect(catalogOptionLabel({ ...base, isLocal: false, id: 'claude-x', displayName: 'C', provider: 'anthropic' })).toBe('C');
+  });
+});
+
+describe('Settings -> Models plain copy (#203)', () => {
+  test('every task row has a one-line description, and only the technical rows are advanced', () => {
+    const tasks = ['chat', 'categorization', 'entity-classification', 'embeddings'];
+    for (const t of tasks) expect(taskDescription(t).length).toBeGreaterThan(0);
+    expect(tasks.filter(isAdvancedTask)).toEqual(['entity-classification', 'embeddings']);
   });
 });

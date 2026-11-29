@@ -86,3 +86,24 @@ export function chatModelNotice(models: { tasks: { task: string; model: string |
   }
   return null;
 }
+
+/** One plain line per Settings → Models task: what it does for the user (#203). */
+export function taskDescription(task: string): string {
+  switch (task) {
+    case 'chat':
+      return 'Answers your questions in Chat.';
+    case 'categorization':
+      return 'Suggests categories for new transactions.';
+    case 'entity-classification':
+      return 'Works out which business or person a transaction belongs to.';
+    case 'embeddings':
+      return 'Not used yet. Will find similar transactions by meaning once a feature needs it.';
+    default:
+      return '';
+  }
+}
+
+/** Rows tucked under the "Advanced" disclosure; Chat and Categorization stay up front (#203). */
+export function isAdvancedTask(task: string): boolean {
+  return task === 'entity-classification' || task === 'embeddings';
+}
