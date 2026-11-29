@@ -233,7 +233,7 @@ describe('buildStdioServer', () => {
     expect(auditRows(db, 'import_file')[0]).toEqual({ decision: 'denied_policy', error_code: 'outside_import_folders' });
   });
 
-  test('import_file reports an ambiguous date order as a warning and takes dateOrder / decimal overrides', async () => {
+  test('import_file refuses an ambiguous date order until dateOrder is given, and takes a decimal override', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'wilson-mcp-locale-'));
     tempDirs.push(dir);
     const ambiguous = join(dir, 'ambiguous.csv');
@@ -243,12 +243,28 @@ describe('buildStdioServer', () => {
 
     const assumedDb = createTestDb();
     const assumed = await connect(assumedDb, { trustHostApproval: true, importFolders: [dir] });
-    const first = jsonOf(await assumed.client.callTool({ name: 'import_file', arguments: { path: ambiguous } }));
-    const firstFile = (first.files as Array<{ dateRange: unknown; warnings?: string[]; message: string }>)[0];
-    expect(firstFile.dateRange).toEqual({ start: '2026-03-04', end: '2026-05-06' });
-    expect(firstFile.warnings).toHaveLength(1);
-    expect(firstFile.warnings![0]).toContain('Date order is ambiguous');
-    expect(firstFile.message).toContain('WARNING');
+    const refused = await assumed.client.callTool({ name: 'import_file', arguments: { path: ambiguous } });
+    expect(refused.isError).toBe(true);
+    const first = jsonOf(refused);
+    expect(first.outcome).toBe('failed');
+    expect(first.transactionsImported).toBe(0);
+    const firstFile = (first.files as Array<{ status: string; message: string }>)[0];
+    expect(firstFile.status).toBe('failed');
+    expect(firstFile.message).toContain('could be read month-first or day-first');
+    expect(firstFile.message).toContain('March 4, 2026 or 3 April 2026');
+    expect(firstFile.message).toContain("dateOrder: 'dmy'");
+    expect((assumedDb.prepare('SELECT COUNT(*) AS n FROM transactions').get() as { n: number }).n).toBe(0);
+    const tool = (await assumed.client.listTools()).tools.find((t) => t.name === 'import_file');
+    expect(tool?.description).toContain('ask the user which order');
+
+    // A warning that does not block the import (ambiguous number format) still comes back per file.
+    const weak = join(dir, 'weak.csv');
+    writeFileSync(weak, 'Date,Description,Amount\n2026-04-03,Laptop,-1.234\n');
+    const warned = jsonOf(await assumed.client.callTool({ name: 'import_file', arguments: { path: weak } }));
+    const warnedFile = (warned.files as Array<{ warnings?: string[]; message: string }>)[0];
+    expect(warnedFile.warnings).toHaveLength(1);
+    expect(warnedFile.warnings![0]).toContain('Number format is ambiguous');
+    expect(warnedFile.message).toContain('WARNING');
 
     const overrideDb = createTestDb();
     const override = await connect(overrideDb, { trustHostApproval: true, importFolders: [dir] });

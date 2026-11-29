@@ -18,8 +18,17 @@ describe('Quicken multi-account QIF through csv_import', () => {
   });
 
   async function runImport() {
-    return JSON.parse((await csvImportTool.func({ filePath: FIXTURE })) as string).data;
+    // Every date in the fixture is early March (3/1–3/4), so the file alone cannot
+    // say whether it is month-first: the import has to be told.
+    return JSON.parse((await csvImportTool.func({ filePath: FIXTURE, dateOrder: 'mdy' })) as string).data;
   }
+
+  test('without dateOrder the file is refused: its dates read either way', async () => {
+    const data = JSON.parse((await csvImportTool.func({ filePath: FIXTURE })) as string).data;
+    expect(data.error).toContain('could be read month-first or day-first');
+    expect(data.error).toContain('"3/1/2026" is March 1, 2026 or 3 January 2026');
+    expect(getTransactions(db)).toHaveLength(0);
+  });
 
   test('imports every cash transaction, including both identical coffees and both splits', async () => {
     const data = await runImport();

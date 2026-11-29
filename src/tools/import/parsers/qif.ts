@@ -368,6 +368,7 @@ export function parseQifDetailed(content: string, options: ImportParseOptions = 
       decimalSource: number.source,
       dateOrder: dates.order,
       dateOrderSource: dates.source,
+      ...(dates.ambiguousDate ? { ambiguousDate: dates.ambiguousDate } : {}),
     },
   };
 }

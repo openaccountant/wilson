@@ -9,6 +9,7 @@ import { detectBank, detectFormat, type BankType } from './detect-bank.js';
 import { parseStatement } from './parse-statement.js';
 import type { ParsedTransaction } from './parsers/chase.js';
 import type { ImportParseOptions } from './parsers/report.js';
+import { describeBothReadings } from './parsers/date.js';
 import { computeExternalId } from './external-id.js';
 import {
   insertTransactions,
@@ -131,7 +132,20 @@ export async function importSingleFile(
   let parsed: ParsedTransaction[];
   let warnings: string[];
   try {
-    ({ transactions: parsed, warnings } = parseStatement(detected.format, detectedBank, content, options));
+    const report = parseStatement(detected.format, detectedBank, content, options);
+    ({ transactions: parsed, warnings } = report);
+    // This path commits with no preview, and a committed file cannot simply be
+    // re-imported (file-hash dedup), so a guessed month-first order is refused.
+    // Dotted dates (read day-first, with a warning) and the fixed-format US
+    // presets never report an assumed month-first order.
+    const { dateOrder, dateOrderSource, ambiguousDate } = report.detected;
+    if (dateOrderSource === 'assumed' && dateOrder === 'mdy' && ambiguousDate) {
+      throw new Error(
+        `the dates in this file could be read month-first or day-first, and nothing in the file settles it: ` +
+          `"${ambiguousDate}" is ${describeBothReadings(ambiguousDate)}. Nothing was imported. ` +
+          `Ask the user which it is, then import again with dateOrder: 'mdy' (month-first) or dateOrder: 'dmy' (day-first).`,
+      );
+    }
   } catch (err) {
     return {
       status: 'failed',
@@ -275,7 +289,9 @@ export const csvImportTool = defineTool({
   description:
     'Import transactions from a bank file or directory (CSV, OFX, or QIF). Auto-detects file format ' +
     'and bank (Chase, Amex, BofA, generic). Prevents duplicates by file hash and per-transaction ID. ' +
-    'When given a directory, imports all valid files (.csv, .ofx, .qif) within it.',
+    'When given a directory, imports all valid files (.csv, .ofx, .qif) within it. ' +
+    'A file whose dates could all be read month-first or day-first (e.g. 03/04/2026) is refused with an error: ' +
+    'ask the user which order the file uses, then call again with dateOrder.',
   schema: z.object({
     filePath: z.string().describe('Path to a bank file (CSV, OFX, or QIF) or a directory containing them'),
     bank: z
@@ -287,7 +303,7 @@ export const csvImportTool = defineTool({
       .optional()
       .describe(
         'Day/month order of numeric dates in generic CSV and QIF files: mdy = 03/04/2026 is March 4, dmy = 3 April. ' +
-        'Omit to detect it from the file; set it only when the user says which it is or an import warned the order was ambiguous.',
+        'Omit to detect it from the file; set it only when the user says which it is, e.g. after an import was refused because the order was ambiguous. Never guess it.',
       ),
     decimal: z
       .enum(['.', ','])

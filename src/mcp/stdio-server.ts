@@ -803,6 +803,8 @@ export function buildStdioServer(opts: StdioServerOptions): McpServer {
         'QFX or QIF file, or a folder of them (not its subfolders). Only files inside the folders the user allowed for imports ' +
         '(by default Downloads and Documents) can be read. Give the full path, e.g. "~/Downloads/chase.csv" or "C:\\Users\\me\\Downloads\\chase.csv". ' +
         'The bank and format are detected automatically. A file imported before is skipped, and duplicate transactions are skipped. ' +
+        'A file whose dates could all be read month-first or day-first (e.g. 03/04/2026) is refused: ask the user which order the file uses, ' +
+        'then call again with dateOrder. Tell the user about any warnings returned. ' +
         'The user is asked to confirm before anything is added.',
       inputSchema: z
         .object({
@@ -811,7 +813,7 @@ export function buildStdioServer(opts: StdioServerOptions): McpServer {
           dateOrder: z
             .enum(['mdy', 'dmy'])
             .optional()
-            .describe('Day/month order of numeric dates: mdy = 03/04/2026 is March 4, dmy = 3 April (default: detect from the file)'),
+            .describe('Day/month order of numeric dates: mdy = 03/04/2026 is March 4, dmy = 3 April (default: detect from the file). Set it only when the user says which; never guess'),
           decimal: z
             .enum(['.', ','])
             .optional()

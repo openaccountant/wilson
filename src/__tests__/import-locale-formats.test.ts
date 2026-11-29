@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { parseAmount, resolveDecimalSeparator } from '../tools/import/parsers/amount.js';
-import { parseNumericDate, resolveDateOrder } from '../tools/import/parsers/date.js';
+import { describeBothReadings, parseNumericDate, resolveDateOrder } from '../tools/import/parsers/date.js';
 
 /**
  * The shared amount and date primitives behind every bank-file parser.
@@ -151,6 +151,18 @@ describe('resolveDateOrder', () => {
     expect(r.warnings[0]).toContain('Date order is ambiguous');
     expect(r.warnings[0]).toContain('2026-03-04');
     expect(r.warnings[0]).toContain('"dmy"');
+    expect(r.ambiguousDate).toBe('03/04/2026');
+  });
+
+  test('dates that are the same either way are not ambiguous', () => {
+    expect(resolveDateOrder(['05/05/2026', '06/06/2026'])).toEqual({ order: 'mdy', source: 'none', warnings: [] });
+    // ...and the example is never one of them.
+    expect(resolveDateOrder(['05/05/2026', '03/04/2026']).ambiguousDate).toBe('03/04/2026');
+  });
+
+  test('describeBothReadings spells out both readings', () => {
+    expect(describeBothReadings('03/04/2026')).toBe('March 4, 2026 or 3 April 2026');
+    expect(describeBothReadings('3/1/26')).toBe('March 1, 2026 or 3 January 2026');
   });
 
   test('all-ambiguous dotted dates are read day-first, still with a warning', () => {

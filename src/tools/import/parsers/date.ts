@@ -42,6 +42,8 @@ export interface DateOrderResolution {
    */
   source: 'option' | 'detected' | 'assumed' | 'none';
   warnings: string[];
+  /** When `assumed`: one date from the file that reads differently in each order. */
+  ambiguousDate?: string;
 }
 
 const quote = (raw: string): string => `"${raw.trim().slice(0, 40)}"`;
@@ -53,7 +55,9 @@ const quote = (raw: string): string => `"${raw.trim().slice(0, 40)}"`;
  * whose second number is over 12 makes it month-first; both in one file throws.
  * When every date reads both ways the order is NOT known: month-first is kept
  * for `/` and `-` dates (day-first for `DD.MM.YYYY`-style dotted dates, which
- * no month-first locale writes) and a warning says so.
+ * no month-first locale writes) and a warning says so. Dates that are the same
+ * either way (05/05/2026) are not ambiguous. Callers that commit without a
+ * preview must not accept an assumed month-first order — see importSingleFile.
  *
  * `override` skips detection, but a date that cannot be read in that order throws.
  */
@@ -73,7 +77,8 @@ export function resolveDateOrder(
     }
     if (d.first > 12) dayFirst ??= raw;
     else if (d.second > 12) monthFirst ??= raw;
-    else {
+    else if (d.first !== d.second) {
+      // 05/05/2026 is the same date either way: it neither proves nor needs an order.
       ambiguous ??= raw;
       if (d.separator !== '.') allDotted = false;
     }
@@ -105,6 +110,7 @@ export function resolveDateOrder(
   return {
     order,
     source: 'assumed',
+    ambiguousDate: ambiguous.trim(),
     warnings: [
       `Date order is ambiguous: every date in this file reads as valid both month-first and day-first. ` +
         `Read as ${assumed} (${quote(ambiguous)} = ${read}). If this file is ${other}, these dates are wrong: ` +
@@ -131,4 +137,16 @@ export function parseNumericDate(raw: string, order: DateOrder): string | null {
   const day = order === 'mdy' ? d.second : d.first;
   if (month > 12) return null;
   return `${fullYear(d.year)}-${pad(month)}-${pad(day)}`;
+}
+
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+
+/** Spell out both readings of an ambiguous date: "03/04/2026" -> "March 4, 2026 or 3 April 2026". */
+export function describeBothReadings(raw: string): string {
+  const mdy = parseNumericDate(raw, 'mdy');
+  const dmy = parseNumericDate(raw, 'dmy');
+  if (!mdy || !dmy) return raw;
+  const [y1, m1, d1] = mdy.split('-').map(Number);
+  const [y2, m2, d2] = dmy.split('-').map(Number);
+  return `${MONTHS[m1 - 1]} ${d1}, ${y1} or ${d2} ${MONTHS[m2 - 1]} ${y2}`;
 }

@@ -22,6 +22,8 @@ export interface DetectedFormat {
   decimalSource?: 'option' | 'detected' | 'default';
   dateOrder?: DateOrder;
   dateOrderSource?: 'option' | 'detected' | 'assumed' | 'none';
+  /** When the date order was `assumed`: one date from the file that reads differently in each order. */
+  ambiguousDate?: string;
 }
 
 /** A parser's full result: the rows plus everything the user should be told about them. */

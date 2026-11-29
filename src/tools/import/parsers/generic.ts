@@ -232,6 +232,7 @@ export function parseGenericCSVDetailed(content: string, options: ImportParseOpt
       decimalSource: number.source,
       dateOrder: dates.order,
       dateOrderSource: dates.source,
+      ...(dates.ambiguousDate ? { ambiguousDate: dates.ambiguousDate } : {}),
     },
   };
 }
