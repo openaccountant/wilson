@@ -159,3 +159,47 @@ describe('canCommitImport — RBAC policy (mirrors /api/import gate)', () => {
     expect(canCommitImport({ authEnabled: true })).toBe(false);
   });
 });
+
+describe('parseStatementContent — number/date format warnings and overrides', () => {
+  const AMBIGUOUS = ['Date,Description,Amount', '03/04/2026,A,-1.00', '05/06/2026,B,-2.00'].join('\n');
+
+  test('an all-ambiguous day/month file previews month-first with a warning', () => {
+    const s = parseStatementContent(AMBIGUOUS);
+    expect(s.dateRange).toEqual({ start: '2026-03-04', end: '2026-05-06' });
+    expect(s.warnings).toHaveLength(1);
+    expect(s.warnings[0]).toContain('Date order is ambiguous');
+    expect(s.detectedFormat.dateOrderSource).toBe('assumed');
+  });
+
+  test('dateOrder override re-reads the file day-first, without the warning', () => {
+    const s = parseStatementContent(AMBIGUOUS, { dateOrder: 'dmy' });
+    expect(s.dateRange).toEqual({ start: '2026-04-03', end: '2026-06-05' });
+    expect(s.warnings).toEqual([]);
+  });
+
+  test('German-style CSV previews correctly', () => {
+    const s = parseStatementContent(['Date;Description;Amount', '13.04.2026;Miete;-1.234,56', '14.04.2026;Kaffee;-4,50'].join('\n'));
+    expect(s.bank).toBe('generic');
+    expect(s.transactions.map((t) => [t.date, t.amount])).toEqual([
+      ['2026-04-13', -1234.56],
+      ['2026-04-14', -4.5],
+    ]);
+    expect(s.total).toBeCloseTo(-1239.06, 2);
+    expect(s.warnings).toEqual([]);
+    expect(s.detectedFormat).toEqual({ decimal: ',', decimalSource: 'detected', dateOrder: 'dmy', dateOrderSource: 'detected' });
+  });
+
+  test('a contradictory file throws (the dialog shows the message as a parse error)', () => {
+    const csv = ['Date,Description,Amount', '13/04/2026,A,-1.00', '04/13/2026,B,-2.00'].join('\n');
+    expect(() => parseStatementContent(csv)).toThrow('Dates in this file are inconsistent');
+  });
+
+  test('bundled US fixtures raise no warnings', () => {
+    for (const f of FIXTURES) {
+      expect({ file: f.path.join('/'), warnings: parseStatementContent(read(...f.path)).warnings }).toEqual({
+        file: f.path.join('/'),
+        warnings: [],
+      });
+    }
+  });
+});

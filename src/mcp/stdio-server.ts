@@ -808,11 +808,19 @@ export function buildStdioServer(opts: StdioServerOptions): McpServer {
         .object({
           path: z.string().min(1).max(1024).describe('Full path to a .csv, .ofx, .qfx or .qif file, or a folder containing them'),
           bank: z.enum(['auto', 'chase', 'amex', 'bofa']).optional().describe('Force a CSV layout (default: detect)'),
+          dateOrder: z
+            .enum(['mdy', 'dmy'])
+            .optional()
+            .describe('Day/month order of numeric dates: mdy = 03/04/2026 is March 4, dmy = 3 April (default: detect from the file)'),
+          decimal: z
+            .enum(['.', ','])
+            .optional()
+            .describe('Decimal separator of amounts: "." = 1,234.56, "," = 1.234,56 (default: detect from the file)'),
         })
         .strict(),
       annotations: importAnnotations,
     },
-    async (args: { path: string; bank?: 'auto' | 'chase' | 'amex' | 'bofa' }) => {
+    async (args: { path: string; bank?: 'auto' | 'chase' | 'amex' | 'bofa'; dateOrder?: 'mdy' | 'dmy'; decimal?: '.' | ',' }) => {
       const tool = 'import_file';
       const killed = refused(tool, 'mutating', args);
       if (killed) return killed;
@@ -831,7 +839,7 @@ export function buildStdioServer(opts: StdioServerOptions): McpServer {
       const results: SingleFileResult[] = [];
       for (const file of files) {
         try {
-          results.push(await importSingleFile(db, file, args.bank));
+          results.push(await importSingleFile(db, file, args.bank, { dateOrder: args.dateOrder, decimal: args.decimal }));
         } catch (err) {
           results.push({
             status: 'failed',
@@ -856,7 +864,9 @@ export function buildStdioServer(opts: StdioServerOptions): McpServer {
           skipped: r.transactionsSkipped,
           ...(r.bankDetected ? { bank: r.bankDetected } : {}),
           ...(r.dateRange ? { dateRange: r.dateRange } : {}),
-          message: r.status === 'failed' ? sanitizeUntrustedText(r.error ?? r.message, 300) : r.message,
+          // Warnings and parse errors quote values from the file.
+          message: r.status === 'failed' || r.warnings ? sanitizeUntrustedText(r.error ?? r.message, r.warnings ? 1200 : 300) : r.message,
+          ...(r.warnings ? { warnings: r.warnings.map((w) => sanitizeUntrustedText(w, 500)) } : {}),
         })),
         uncategorized: getUncategorizedCount(db),
         next: imported > 0 ? 'Try get_spending_summary, or list_uncategorized to categorize the new rows.' : undefined,

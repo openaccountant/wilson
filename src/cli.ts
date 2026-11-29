@@ -540,6 +540,9 @@ export async function runCli() {
           if (data.transactionsSkipped > 0) {
             msg += `\n${data.transactionsSkipped} duplicates skipped.`;
           }
+          for (const warning of (data.warnings ?? []) as string[]) {
+            msg += `\n\n**Warning:** ${warning}`;
+          }
           msg += '\n\nRun `/categorize` to categorize them.';
           chatLog.finalizeAnswer(msg);
         }

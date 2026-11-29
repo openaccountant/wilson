@@ -128,14 +128,14 @@ describe('wilson --mcp-server (stdio round trip)', () => {
 
 async function connect(
   db: Database,
-  opts: { elicit?: 'accept' | 'decline'; allowChanges?: boolean; trustHostApproval?: boolean } = {}
+  opts: { elicit?: 'accept' | 'decline'; allowChanges?: boolean; trustHostApproval?: boolean; importFolders?: string[] } = {}
 ) {
   const server = buildStdioServer({
     db,
     profile: 'test',
     // Tests opt out explicitly; production defaults to off (see 'fail closed').
     allowChanges: 'allowChanges' in opts ? opts.allowChanges : true,
-    importFolders: [join(ROOT, 'data')],
+    importFolders: opts.importFolders ?? [join(ROOT, 'data')],
     trustHostApproval: opts.trustHostApproval,
     launchDashboard: async () => ({ url: 'http://127.0.0.1:3141', started: true, opened: false }),
   });
@@ -231,6 +231,36 @@ describe('buildStdioServer', () => {
     expect(missing.isError).toBe(true);
     expect(textOf(missing)).toContain('No file or folder');
     expect(auditRows(db, 'import_file')[0]).toEqual({ decision: 'denied_policy', error_code: 'outside_import_folders' });
+  });
+
+  test('import_file reports an ambiguous date order as a warning and takes dateOrder / decimal overrides', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wilson-mcp-locale-'));
+    tempDirs.push(dir);
+    const ambiguous = join(dir, 'ambiguous.csv');
+    writeFileSync(ambiguous, 'Date,Description,Amount\n03/04/2026,Rent,-1200.00\n05/06/2026,Coffee,-4.50\n');
+    const german = join(dir, 'german.csv');
+    writeFileSync(german, 'Date;Description;Amount\n03.04.2026;Miete;-1.234,56\n05.04.2026;Kaffee;-4,50\n');
+
+    const assumedDb = createTestDb();
+    const assumed = await connect(assumedDb, { trustHostApproval: true, importFolders: [dir] });
+    const first = jsonOf(await assumed.client.callTool({ name: 'import_file', arguments: { path: ambiguous } }));
+    const firstFile = (first.files as Array<{ dateRange: unknown; warnings?: string[]; message: string }>)[0];
+    expect(firstFile.dateRange).toEqual({ start: '2026-03-04', end: '2026-05-06' });
+    expect(firstFile.warnings).toHaveLength(1);
+    expect(firstFile.warnings![0]).toContain('Date order is ambiguous');
+    expect(firstFile.message).toContain('WARNING');
+
+    const overrideDb = createTestDb();
+    const override = await connect(overrideDb, { trustHostApproval: true, importFolders: [dir] });
+    const second = jsonOf(await override.client.callTool({ name: 'import_file', arguments: { path: ambiguous, dateOrder: 'dmy' } }));
+    const secondFile = (second.files as Array<{ dateRange: unknown; warnings?: string[] }>)[0];
+    expect(secondFile.dateRange).toEqual({ start: '2026-04-03', end: '2026-06-05' });
+    expect(secondFile.warnings).toBeUndefined();
+
+    const third = jsonOf(await override.client.callTool({ name: 'import_file', arguments: { path: german, decimal: ',', dateOrder: 'dmy' } }));
+    expect(third.outcome).toBe('imported');
+    const amounts = (overrideDb.prepare(`SELECT amount FROM transactions WHERE description IN ('Miete', 'Kaffee') ORDER BY amount`).all() as { amount: number }[]).map((r) => r.amount);
+    expect(amounts).toEqual([-1234.56, -4.5]);
   });
 
   test('allowChanges=false offers only reads and the dashboard', async () => {

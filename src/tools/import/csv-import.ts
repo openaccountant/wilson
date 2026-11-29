@@ -6,13 +6,9 @@ import { parse } from 'csv-parse/sync';
 import type { Database } from '../../db/compat-sqlite.js';
 import { defineTool } from '../define-tool.js';
 import { detectBank, detectFormat, type BankType } from './detect-bank.js';
-import { parseChaseCSV } from './parsers/chase.js';
-import { parseAmexCSV } from './parsers/amex.js';
-import { parseGenericCSV } from './parsers/generic.js';
-import { parseOfx } from './parsers/ofx.js';
-import { parseQif } from './parsers/qif.js';
-import { parseBofA } from './parsers/bofa.js';
+import { parseStatement } from './parse-statement.js';
 import type { ParsedTransaction } from './parsers/chase.js';
+import type { ImportParseOptions } from './parsers/report.js';
 import { computeExternalId } from './external-id.js';
 import {
   insertTransactions,
@@ -77,12 +73,19 @@ export interface SingleFileResult {
   dateRange?: { start: string; end: string };
   message: string;
   error?: string;
+  /**
+   * Problems that did not stop the import but may mean the imported rows are
+   * wrong or incomplete (ambiguous date order or number format, rows left out).
+   * Also appended to `message`. Absent when there are none.
+   */
+  warnings?: string[];
 }
 
 export async function importSingleFile(
   database: Database,
   filePath: string,
   bank?: 'chase' | 'amex' | 'bofa' | 'auto',
+  options: ImportParseOptions = {},
 ): Promise<SingleFileResult> {
   // 1. Read file and compute SHA-256 hash
   let content: string;
@@ -126,35 +129,9 @@ export async function importSingleFile(
 
   // 4. Parse with appropriate parser
   let parsed: ParsedTransaction[];
+  let warnings: string[];
   try {
-    switch (detected.format) {
-      case 'ofx':
-        parsed = parseOfx(content);
-        break;
-      case 'qif':
-        parsed = parseQif(content);
-        break;
-      case 'csv':
-        switch (detectedBank) {
-          case 'chase':
-            parsed = parseChaseCSV(content);
-            break;
-          case 'amex':
-            parsed = parseAmexCSV(content);
-            break;
-          case 'bofa':
-          case 'bofa-cc':
-            parsed = parseBofA(content);
-            break;
-          default:
-            parsed = parseGenericCSV(content);
-            break;
-        }
-        break;
-      default:
-        parsed = parseGenericCSV(content);
-        break;
-    }
+    ({ transactions: parsed, warnings } = parseStatement(detected.format, detectedBank, content, options));
   } catch (err) {
     return {
       status: 'failed',
@@ -271,6 +248,7 @@ export async function importSingleFile(
   let message = `Imported ${count} transactions from ${formatLabel} (${dateRangeStart} to ${dateRangeEnd}).`;
   if (skipped > 0) message += ` ${skipped} duplicates skipped.`;
   if (autoLinked > 0) message += ` ${autoLinked} transactions auto-linked to accounts.`;
+  for (const warning of warnings) message += ` WARNING: ${warning}`;
 
   return {
     status: 'imported',
@@ -282,6 +260,7 @@ export async function importSingleFile(
     bankDetected: detectedBank,
     dateRange: { start: dateRangeStart, end: dateRangeEnd },
     message,
+    ...(warnings.length > 0 ? { warnings } : {}),
   };
 }
 
@@ -303,8 +282,23 @@ export const csvImportTool = defineTool({
       .enum(['chase', 'amex', 'bofa', 'auto'])
       .optional()
       .describe('Bank name (auto-detects if omitted)'),
+    dateOrder: z
+      .enum(['mdy', 'dmy'])
+      .optional()
+      .describe(
+        'Day/month order of numeric dates in generic CSV and QIF files: mdy = 03/04/2026 is March 4, dmy = 3 April. ' +
+        'Omit to detect it from the file; set it only when the user says which it is or an import warned the order was ambiguous.',
+      ),
+    decimal: z
+      .enum(['.', ','])
+      .optional()
+      .describe(
+        'Decimal separator of amounts in generic CSV, QIF and OFX files: "." = 1,234.56, "," = 1.234,56. ' +
+        'Omit to detect it from the file.',
+      ),
   }),
-  func: async ({ filePath: rawPath, bank }) => {
+  func: async ({ filePath: rawPath, bank, dateOrder, decimal }) => {
+    const parseOptions: ImportParseOptions = { dateOrder, decimal };
     const database = getDb();
 
     // Strip leading @ from file autocomplete and surrounding quotes
@@ -320,7 +314,7 @@ export const csvImportTool = defineTool({
 
     if (!isDir) {
       // Single file import
-      const result = await importSingleFile(database, cleanPath, bank);
+      const result = await importSingleFile(database, cleanPath, bank, parseOptions);
       if (result.status === 'failed') {
         return formatToolResult({ error: result.error ?? result.message });
       }
@@ -340,6 +334,7 @@ export const csvImportTool = defineTool({
         formatDetected: result.formatDetected,
         bankDetected: result.bankDetected,
         dateRange: result.dateRange,
+        ...(result.warnings ? { warnings: result.warnings } : {}),
         message: result.message,
       });
     }
@@ -367,7 +362,7 @@ export const csvImportTool = defineTool({
 
     const results: SingleFileResult[] = [];
     for (const file of importableFiles) {
-      results.push(await importSingleFile(database, file, bank));
+      results.push(await importSingleFile(database, file, bank, parseOptions));
     }
 
     const imported = results.filter((r) => r.status === 'imported');
@@ -385,6 +380,10 @@ export const csvImportTool = defineTool({
     if (failed.length > 0) {
       parts.push(`Failures: ${failed.map((r) => `${r.file}: ${r.error}`).join('; ')}`);
     }
+    const warned = results.filter((r) => r.warnings?.length);
+    if (warned.length > 0) {
+      parts.push(`Warnings: ${warned.map((r) => `${r.file}: ${r.warnings!.join(' ')}`).join('; ')}`);
+    }
 
     return formatToolResult({
       success: imported.length > 0,
@@ -396,7 +395,12 @@ export const csvImportTool = defineTool({
       totalTransactionsImported: totalImported,
       totalTransactionsSkipped: totalSkipped,
       totalTransactionsLinked: totalLinked,
-      fileResults: results.map((r) => ({ file: r.file, status: r.status, message: r.message })),
+      fileResults: results.map((r) => ({
+        file: r.file,
+        status: r.status,
+        message: r.message,
+        ...(r.warnings ? { warnings: r.warnings } : {}),
+      })),
       message: parts.join('. ') + '.',
     });
   },

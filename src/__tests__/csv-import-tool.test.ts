@@ -211,9 +211,7 @@ describe('csv_import edge cases', () => {
     tmpFiles.length = 0;
   });
 
-  test('CSV with MM/DD/YY date format (2-digit year) imported as-is via generic parser', async () => {
-    // The generic parser's normalizeDate does not handle 2-digit years,
-    // so dates pass through as-is. Verify parsing doesn't throw.
+  test('CSV with MM/DD/YY date format (2-digit year) is normalized via generic parser', async () => {
     const csv = `Date,Description,Amount
 01/15/26,Coffee Shop,-5.50
 02/20/26,Grocery Store,-42.00`;
@@ -222,6 +220,89 @@ describe('csv_import edge cases', () => {
     const result = JSON.parse(raw as string);
     expect(result.data.success).toBe(true);
     expect(result.data.transactionsImported).toBe(2);
+    expect(result.data.dateRange).toEqual({ start: '2026-01-15', end: '2026-02-20' });
+    expect(result.data.warnings).toBeUndefined();
+  });
+
+  test('German-style CSV (semicolons, DD.MM.YYYY, decimal comma) imports the right dates and amounts', async () => {
+    const csv = `Date;Description;Amount
+03.04.2026;Miete;-1.234,56
+15.04.2026;Kaffee;-4,50`;
+    const raw = await csvImportTool.func({ filePath: writeTmp(csv) });
+    const result = JSON.parse(raw as string);
+    expect(result.data.success).toBe(true);
+    expect(result.data.warnings).toBeUndefined();
+    const txns = getTransactions(db);
+    expect(txns.map((t) => [t.date, t.amount]).sort()).toEqual([
+      ['2026-04-03', -1234.56],
+      ['2026-04-15', -4.5],
+    ]);
+  });
+
+  test('UK-style CSV (DD/MM/YYYY, £) imports day-first for every row', async () => {
+    const csv = `Date,Description,Amount
+03/04/2026,Rent,"-£1,234.56"
+25/04/2026,Coffee,-£4.50`;
+    const raw = await csvImportTool.func({ filePath: writeTmp(csv) });
+    expect(JSON.parse(raw as string).data.success).toBe(true);
+    const txns = getTransactions(db);
+    expect(txns.map((t) => [t.date, t.amount]).sort()).toEqual([
+      ['2026-04-03', -1234.56],
+      ['2026-04-25', -4.5],
+    ]);
+  });
+
+  test('an all-ambiguous day/month file imports month-first and says so in warnings and message', async () => {
+    const csv = `Date,Description,Amount
+03/04/2026,Rent,-1200.00
+05/06/2026,Coffee,-4.50`;
+    const raw = await csvImportTool.func({ filePath: writeTmp(csv) });
+    const result = JSON.parse(raw as string);
+    expect(result.data.success).toBe(true);
+    expect(result.data.dateRange).toEqual({ start: '2026-03-04', end: '2026-05-06' });
+    expect(result.data.warnings).toHaveLength(1);
+    expect(result.data.warnings[0]).toContain('Date order is ambiguous');
+    expect(result.data.message).toContain('WARNING: Date order is ambiguous');
+  });
+
+  test('dateOrder option overrides detection', async () => {
+    const csv = `Date,Description,Amount
+03/04/2026,Rent,-1200.00
+05/06/2026,Coffee,-4.50`;
+    const raw = await csvImportTool.func({ filePath: writeTmp(csv), dateOrder: 'dmy' });
+    const result = JSON.parse(raw as string);
+    expect(result.data.dateRange).toEqual({ start: '2026-04-03', end: '2026-06-05' });
+    expect(result.data.warnings).toBeUndefined();
+    expect(result.data.message).not.toContain('WARNING');
+  });
+
+  test('decimal option overrides detection', async () => {
+    const csv = `Date,Description,Amount
+2026-04-03,Laptop,-1.234
+2026-04-04,Coffee,-5`;
+    const raw = await csvImportTool.func({ filePath: writeTmp(csv), decimal: ',' });
+    expect(JSON.parse(raw as string).data.warnings).toBeUndefined();
+    expect(getTransactions(db).map((t) => t.amount).sort((a, b) => a - b)).toEqual([-1234, -5]);
+  });
+
+  test('a file whose dates contradict each other is rejected, nothing imported', async () => {
+    const csv = `Date,Description,Amount
+13/04/2026,Rent,-1200.00
+04/13/2026,Coffee,-4.50`;
+    const raw = await csvImportTool.func({ filePath: writeTmp(csv) });
+    const result = JSON.parse(raw as string);
+    expect(result.data.error).toContain('Dates in this file are inconsistent');
+    expect(getTransactions(db)).toHaveLength(0);
+  });
+
+  test('a file whose amounts mix number formats is rejected, nothing imported', async () => {
+    const csv = `Date,Description,Amount
+2026-04-03,Rent,"-1.234,56"
+2026-04-04,Coffee,"-1,234.56"`;
+    const raw = await csvImportTool.func({ filePath: writeTmp(csv) });
+    const result = JSON.parse(raw as string);
+    expect(result.data.error).toContain('mix number formats');
+    expect(getTransactions(db)).toHaveLength(0);
   });
 
   test('CSV with MM/DD/YYYY date format imports correctly', async () => {
@@ -373,6 +454,22 @@ describe('csv_import directory support', () => {
     expect(result.data.filesSkipped).toBe(1);
     expect(result.data.filesImported).toBe(0);
     expect(result.data.totalTransactionsImported).toBe(0);
+  });
+
+  test('per-file warnings are reported for a directory import', async () => {
+    const dir = makeTmpDir();
+    writeFileSync(join(dir, 'ambiguous.csv'), 'Date,Description,Amount\n03/04/2026,Rent,-1200.00\n');
+    writeFileSync(join(dir, 'chase.csv'), CHASE_DIR_CSV);
+    const raw = await csvImportTool.func({ filePath: dir });
+    const result = JSON.parse(raw as string);
+    expect(result.data.filesImported).toBe(2);
+    const byFile = Object.fromEntries(
+      (result.data.fileResults as { file: string; warnings?: string[] }[]).map((r) => [r.file.split('/').pop(), r.warnings]),
+    );
+    expect(byFile['ambiguous.csv']).toHaveLength(1);
+    expect(byFile['ambiguous.csv']![0]).toContain('Date order is ambiguous');
+    expect(byFile['chase.csv']).toBeUndefined();
+    expect(result.data.message).toContain('Warnings:');
   });
 
   test('single file path still works (regression)', async () => {
