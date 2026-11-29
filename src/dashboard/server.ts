@@ -39,7 +39,7 @@ import { annotateAgentPresent, handleJudgementRoute } from './judgement-routes.j
 import { buildScheduleC, scheduleCToCsv, scheduleCToXlsxBuffer } from '../tools/tax/schedule-c.js';
 import { hasLicense } from '../licensing/license.js';
 import { getCheckoutUrl } from '../licensing/upsell.js';
-import { initChatSession, handleChatMessage, getCategorizeProgress, nextChatModelInfo, serverChatModelInfo } from './chat.js';
+import { initChatSession, handleChatMessage, getCategorizeProgress, nextChatModelInfo, serverChatModelInfo, readOllamaModelsIfUsed } from './chat.js';
 import {
   isAuthEnabled, enableAuth, disableAuth, lanAuthReady, hasActiveAdmin,
   listUsers, getUserCount, deactivateUser, LastAdminError, hashPassword, insertUser, createFirstAdmin,
@@ -334,6 +334,7 @@ function trainingExportFlags(url: URL): ExportQualifyOptions {
 export async function startDashboardServer(db: Database, preferredPort?: number, options?: DashboardServerOptions) {
   const traceEmbed = options?.traceEmbed;
   const port = preferredPort ?? DEFAULT_PORT;
+  void readOllamaModelsIfUsed();
 
   // The bind address is read once, here: a profile switch cannot change it.
   const hostname = options?.hostname ?? resolveBindHost();
@@ -1230,6 +1231,7 @@ export async function startDashboardServer(db: Database, preferredPort?: number,
             return Response.json({ error: mentions.error }, { status: 400, headers });
           }
           const contextBlock = resolveMentionContext(activeDb, mentions.mentions);
+          await readOllamaModelsIfUsed();
           // On-device subagent handoff (advisory): validated, its steps re-run
           // on this DB, rendered as a framed untrusted block after the mention
           // block. Invalid or oversized payloads render '' and never fail the chat.
@@ -1264,6 +1266,7 @@ export async function startDashboardServer(db: Database, preferredPort?: number,
         // ── Hybrid (local-first WebGPU) chat ────────────────────────
 
         if (path === '/api/config/local-chat') {
+          await readOllamaModelsIfUsed();
           // serverModelLocal: while the in-tab model downloads, the browser lets the server answer only when the
           // model its next turn would use runs on this machine; otherwise the turn waits for the in-tab model.
           return Response.json({ ...apiLocalChatConfig(), serverModelLocal: nextChatModelInfo().serverModelLocal }, { headers });

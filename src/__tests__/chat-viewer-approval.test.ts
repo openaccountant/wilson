@@ -14,6 +14,7 @@ import { startDashboardServer, stopDashboardServer } from '../dashboard/server.j
 import { setInitialProfile, closeAll } from '../dashboard/db-manager.js';
 import { createUser, enableAuth } from '../dashboard/auth.js';
 import { provenanceBadge, type ServerModelInfo } from '../dashboard/chat-provenance.js';
+import { resetOllamaModelsForTests } from '../utils/ollama.js';
 
 /**
  * #156 — with dashboard auth on, a `viewer` must not be able to make the chat
@@ -186,6 +187,9 @@ describe('#167: /api/chat says where the server agent model runs, for the proven
   let db: Database;
   let server: Awaited<ReturnType<typeof startDashboardServer>>['server'];
   let base: string;
+  let ollamaTags: object[];
+  let fakeOllama: ReturnType<typeof scopedSpy>;
+  const realFetch = globalThis.fetch;
 
   const chat = async (query: string) => {
     const res = await fetch(base + '/api/chat', {
@@ -202,6 +206,10 @@ describe('#167: /api/chat says where the server agent model runs, for the proven
     saveConfig({});
     setSetting('modelId', 'gpt-5.2');
     setSetting('provider', 'openai');
+    resetOllamaModelsForTests();
+    ollamaTags = [];
+    fakeOllama = scopedSpy(globalThis, 'fetch', (async (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).endsWith('/api/tags') ? Response.json({ models: ollamaTags }) : realFetch(input, init)) as typeof fetch);
     db = createTestDb();
     seedTestData(db);
     script = [];
@@ -214,6 +222,7 @@ describe('#167: /api/chat says where the server agent model runs, for the proven
   afterEach(async () => {
     await waitForAsync(async () => !isChatRunActive()).catch(() => {});
     stopDashboardServer(server);
+    fakeOllama.restore();
     setChatDeadlineMs(null);
     saveConfig({});
     closeAll();
@@ -356,6 +365,17 @@ describe('#167: /api/chat says where the server agent model runs, for the proven
       const body = await chat('hello');
       expect(body.serverModelLocal).toBe(true);
       expect(body.serverProvider).toBeNull();
+    });
+
+    test('a cloud model copied under a plain name while the dashboard runs is not local in the next reply', async () => {
+      delete process.env.OLLAMA_BASE_URL;
+      ollamaTags = [{ name: 'qwen3:8b' }];
+      setSetting('modelId', 'ollama:qwen3:8b');
+      setSetting('provider', 'ollama');
+      expect((await chat('hello')).serverModelLocal).toBe(true);
+      ollamaTags = [{ name: 'qwen3:8b' }, { name: 'mine:latest', remote_model: 'gpt-oss:120b', remote_host: 'https://ollama.com:443' }];
+      setSetting('modelId', 'ollama:mine');
+      expect(await chat('hello again')).toMatchObject({ serverModelLocal: false, serverProvider: 'Ollama Cloud' });
     });
 
     test('a local chat model with categorization pinned to an Ollama cloud model is not local', async () => {

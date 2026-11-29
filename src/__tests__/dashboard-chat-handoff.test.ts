@@ -187,7 +187,14 @@ describe('POST /api/chat localHandoff', () => {
   test('Q10: priorLocalTurns are kept for a local chat provider', async () => {
     setSetting('provider', 'ollama');
     setSetting('modelId', 'ollama:llama3.1');
-    await post({ query: 'and groceries?', localHandoff: handoff() });
+    const realFetch = globalThis.fetch;
+    const ollama = spyOn(globalThis, 'fetch').mockImplementation((async (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).endsWith('/api/tags') ? Response.json({ models: [{ name: 'llama3.1:latest' }] }) : realFetch(input, init)) as typeof fetch);
+    try {
+      await post({ query: 'and groceries?', localHandoff: handoff() });
+    } finally {
+      ollama.mockRestore();
+    }
     const block = captured[0].contextBlock!;
     expect(block).toContain('what was my dining total?');
   });

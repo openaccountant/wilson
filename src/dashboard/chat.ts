@@ -22,7 +22,8 @@ import type { ToolProgress } from '../model/types.js';
 import { getTaskModel, type OverridableTask } from '../model/task-models.js';
 import { resolveProvider } from '../providers.js';
 import { isChatProviderLocal } from './local-handoff.js';
-import { modelLocality } from '../model/locality.js';
+import { enforcedModelLocality, modelLocality } from '../model/locality.js';
+import { listOllamaModels } from '../utils/ollama.js';
 import { formatCategorizeSummary, parseCategorizeResult } from '../tools/categorize/summary.js';
 import { canWrite, getUser, onAuthEnabled, onWriteRevoked, type DashboardUser } from './auth.js';
 import { ensureHandoffSecret, setHandoffReplayDb } from '../training/handoff-tag.js';
@@ -100,7 +101,7 @@ function chatModelInfo(model: () => { model: string; provider: string }): Server
   try {
     const cfg = model();
     const routed = modelLocality(cfg.model);
-    const tasks = AGENT_TASK_MODELS.map((task) => modelLocality(getTaskModel(task)));
+    const tasks = AGENT_TASK_MODELS.map((task) => enforcedModelLocality(getTaskModel(task)));
     const cloudTask = tasks.find((l) => !l.local);
     // Who is named: a cloud provider over another machine (the rows went to the cloud), the chat model first.
     const offMachine = [routed, ...tasks].filter((l) => !l.local);
@@ -110,6 +111,16 @@ function chatModelInfo(model: () => { model: string; provider: string }): Server
     return { serverModelLocal: isChatProviderLocal(cfg) && !cloudTask, serverProvider, serverHost: other?.remoteHost ?? null };
   } catch {
     return { serverModelLocal: false, serverProvider: null, serverHost: null };
+  }
+}
+
+export async function readOllamaModelsIfUsed(): Promise<void> {
+  try {
+    const models = [getConfiguredModel().model, ...AGENT_TASK_MODELS.map((task) => getTaskModel(task))];
+    const ollamaCouldBeLocal = models.map((model) => modelLocality(model)).some((l) => l.local && l.provider.id === 'ollama');
+    if (ollamaCouldBeLocal) await listOllamaModels();
+  } catch {
+    return;
   }
 }
 
