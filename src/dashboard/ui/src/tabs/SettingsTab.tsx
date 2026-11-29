@@ -171,6 +171,12 @@ function SecuritySection() {
   const [adminError, setAdminError] = useState('');
   // The server's reason when removing a user is refused (e.g. the 409 for the last active admin).
   const [userError, setUserError] = useState('');
+  const [showChangePw, setShowChangePw] = useState(false);
+  const [currentPw, setCurrentPw] = useState('');
+  const [newPw, setNewPw] = useState('');
+  const [changingPw, setChangingPw] = useState(false);
+  const [pwError, setPwError] = useState('');
+  const [pwNotice, setPwNotice] = useState('');
 
   const isAdmin = authStatus?.user?.role === 'admin';
   const authEnabled = authStatus?.authEnabled ?? false;
@@ -248,6 +254,25 @@ function SecuritySection() {
       setError(err instanceof Error ? err.message : 'Failed to create user');
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleChangePassword() {
+    setChangingPw(true);
+    setPwError('');
+    try {
+      await api('/api/auth/password', {
+        method: 'POST',
+        body: JSON.stringify({ currentPassword: currentPw, newPassword: newPw }),
+      });
+      setCurrentPw('');
+      setNewPw('');
+      setShowChangePw(false);
+      setPwNotice('Password changed. Other sessions were signed out.');
+    } catch (err) {
+      setPwError(apiErrorMessage(err, 'Could not change the password.'));
+    } finally {
+      setChangingPw(false);
     }
   }
 
@@ -411,6 +436,64 @@ function SecuritySection() {
               ))}
             </div>
             {userError && <div role="alert" className="text-xs text-red mt-2">{userError}</div>}
+          </div>
+        )}
+
+        {/* Change my password (any signed-in user) */}
+        {authEnabled && authStatus?.user && (
+          <div>
+            {showChangePw ? (
+              <form
+                className="space-y-2"
+                onSubmit={(e) => { e.preventDefault(); void handleChangePassword(); }}
+              >
+                <div className="flex gap-2">
+                  <input
+                    type="password"
+                    value={currentPw}
+                    onChange={(e) => setCurrentPw(e.target.value)}
+                    placeholder="Current password"
+                    autoComplete="current-password"
+                    className="bg-surface border border-border rounded px-2 py-1.5 text-sm text-text flex-1"
+                  />
+                  <input
+                    type="password"
+                    value={newPw}
+                    onChange={(e) => setNewPw(e.target.value)}
+                    placeholder="New password (8+ characters)"
+                    autoComplete="new-password"
+                    className="bg-surface border border-border rounded px-2 py-1.5 text-sm text-text flex-1"
+                  />
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    type="submit"
+                    disabled={changingPw || !currentPw || newPw.length < 8}
+                    className="bg-green text-black px-3 py-1 rounded text-xs font-medium cursor-pointer border-none disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {changingPw ? 'Saving...' : 'Change Password'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setShowChangePw(false); setCurrentPw(''); setNewPw(''); setPwError(''); }}
+                    className="bg-transparent text-text-muted border border-border px-3 py-1 rounded text-xs cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+                {pwError && <div role="alert" className="text-xs text-red">{pwError}</div>}
+              </form>
+            ) : (
+              <div className="flex items-center gap-3">
+                <button
+                  onClick={() => { setShowChangePw(true); setPwNotice(''); }}
+                  className="text-xs text-green bg-transparent border border-border rounded px-3 py-1.5 cursor-pointer hover:border-green"
+                >
+                  Change my password
+                </button>
+                {pwNotice && <span role="status" className="text-xs text-text-muted">{pwNotice}</span>}
+              </div>
+            )}
           </div>
         )}
 

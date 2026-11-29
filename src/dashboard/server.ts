@@ -44,6 +44,7 @@ import {
   isAuthEnabled, enableAuth, disableAuth, lanAuthReady, hasActiveAdmin,
   listUsers, getUserCount, deactivateUser, LastAdminError, hashPassword, insertUser, createFirstAdmin,
   verifyLogin, validateToken, revokeToken, cleanExpiredSessions, canWrite,
+  verifyCurrentPassword, applyPasswordChange, MIN_PASSWORD_LENGTH,
   type DashboardUser,
 } from './auth.js';
 import {
@@ -688,6 +689,39 @@ export async function startDashboardServer(db: Database, preferredPort?: number,
             // tool access minted under the now-dead login.
             if (currentUser) revokeGrantsForUser(activeDb, currentUser.id);
           }
+          return Response.json({ success: true }, { headers });
+        }
+
+        if (path === '/api/auth/password' && req.method === 'POST') {
+          if (!currentUser || !bearerToken) {
+            return Response.json({ error: 'Sign in to change your password.' }, { status: 401, headers });
+          }
+          const body = await jsonBody<{ currentPassword?: unknown; newPassword?: unknown }>(req);
+          if (typeof body.currentPassword !== 'string' || typeof body.newPassword !== 'string' || !body.currentPassword || !body.newPassword) {
+            return Response.json({ error: 'currentPassword and newPassword required' }, { status: 400, headers });
+          }
+          if (body.newPassword.length < MIN_PASSWORD_LENGTH) {
+            return Response.json({ error: `New password must be at least ${MIN_PASSWORD_LENGTH} characters.` }, { status: 400, headers });
+          }
+          if (body.newPassword === body.currentPassword) {
+            return Response.json({ error: 'New password must differ from the current one.' }, { status: 400, headers });
+          }
+          const userId = currentUser.id;
+          const checked = await verifyCurrentPassword(activeDb, userId, body.currentPassword);
+          if (checked === 'rate_limited') {
+            return Response.json({ error: 'Too many wrong passwords. Try again in a few minutes.' }, { status: 429, headers });
+          }
+          if (checked === 'inactive') return unauthorized();
+          if (checked === 'wrong_password') {
+            return Response.json({ error: 'Current password is incorrect.' }, { status: 403, headers });
+          }
+          const newHash = await hashPassword(body.newPassword);
+          // The verify and hash awaited: same profile, and the login still live and still this user's.
+          const stale = recheck();
+          if (stale) return refusal(stale);
+          applyPasswordChange(activeDb, userId, newHash, bearerToken);
+          // The generated first-boot password is dead now; its plaintext file must not outlive it.
+          consumeInitialAdminPasswordFile();
           return Response.json({ success: true }, { headers });
         }
 

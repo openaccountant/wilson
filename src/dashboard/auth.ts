@@ -308,6 +308,64 @@ export function validateToken(db: Database, token: string): DashboardUser | null
   return row ?? null;
 }
 
+export const MIN_PASSWORD_LENGTH = 8;
+
+const PASSWORD_CHANGE_MAX_FAILURES = 5;
+const PASSWORD_CHANGE_WINDOW_MS = 15 * 60 * 1000;
+/** Wrong-current-password attempts per user id (in memory; a restart clears it). Bounds guessing from a stolen session. */
+const passwordChangeFailures = new Map<number, { count: number; since: number }>();
+
+/** Clears the change-password throttle (tests). */
+export function resetPasswordChangeThrottle(): void {
+  passwordChangeFailures.clear();
+}
+
+/** True while `userId` has used up its wrong-current-password attempts for the window. */
+export function isPasswordChangeLimited(userId: number): boolean {
+  const entry = passwordChangeFailures.get(userId);
+  if (!entry) return false;
+  if (Date.now() - entry.since > PASSWORD_CHANGE_WINDOW_MS) {
+    passwordChangeFailures.delete(userId);
+    return false;
+  }
+  return entry.count >= PASSWORD_CHANGE_MAX_FAILURES;
+}
+
+/** Verify the current password of `userId`, counting a miss against the throttle. */
+export async function verifyCurrentPassword(
+  db: Database,
+  userId: number,
+  current: string
+): Promise<'ok' | 'wrong_password' | 'rate_limited' | 'inactive'> {
+  if (isPasswordChangeLimited(userId)) return 'rate_limited';
+  const row = db.prepare('SELECT password_hash, is_active FROM dashboard_users WHERE id = @id')
+    .get({ id: userId }) as { password_hash: string; is_active: number } | undefined;
+  if (!row || !row.is_active) return 'inactive';
+  if (!(await Bun.password.verify(current, row.password_hash))) {
+    const entry = passwordChangeFailures.get(userId);
+    const fresh = !entry || Date.now() - entry.since > PASSWORD_CHANGE_WINDOW_MS;
+    passwordChangeFailures.set(userId, { count: fresh ? 1 : entry.count + 1, since: fresh ? Date.now() : entry.since });
+    return 'wrong_password';
+  }
+  passwordChangeFailures.delete(userId);
+  return 'ok';
+}
+
+/**
+ * Store an already-hashed new password for `userId` and end every other session of theirs (all but
+ * `keepToken`), plus their WebMCP / HTTP-MCP grants and the operations pending under them: whoever held
+ * the old password, or a stolen session, loses access with it. The caller has verified the current password.
+ */
+export function applyPasswordChange(db: Database, userId: number, newHash: string, keepToken: string): void {
+  db.transaction(() => {
+    db.prepare("UPDATE dashboard_users SET password_hash = @hash, updated_at = datetime('now') WHERE id = @id")
+      .run({ id: userId, hash: newHash });
+    db.prepare('DELETE FROM dashboard_sessions WHERE user_id = @id AND token != @keep').run({ id: userId, keep: keepToken });
+    revokeGrantsForUser(db, userId);
+    expirePendingOperationsForUser(db, userId, 'password_changed');
+  })();
+}
+
 export function revokeToken(db: Database, token: string): void {
   db.prepare('DELETE FROM dashboard_sessions WHERE token = @token').run({ token });
 }
