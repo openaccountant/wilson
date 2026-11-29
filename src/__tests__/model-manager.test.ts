@@ -95,6 +95,9 @@ describe('local-chat config: revision, cache flag and the Browser model setting'
   test('a malformed setting is ignored, never trusted', () => {
     for (const bad of [
       { repo: 'no-slash', revision: 'c'.repeat(40), dtype: 'q4' },
+      { repo: 'someone/..', revision: 'c'.repeat(40), dtype: 'q4' },
+      { repo: 'someone/.', revision: 'c'.repeat(40), dtype: 'q4' },
+      { repo: '../x', revision: 'c'.repeat(40), dtype: 'q4' },
       { repo: 'a/b', revision: 'main', dtype: 'q4' },
       { repo: 'a/b', revision: 'c'.repeat(40), dtype: 'q9' },
       'a/b',

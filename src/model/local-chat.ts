@@ -152,11 +152,18 @@ function readSetting<T>(key: string, fallback: T): T {
 }
 
 /** The saved Browser model setting, or null when absent or malformed (malformed is ignored, never trusted). */
+/**
+ * A Hub repo id, `owner/name`. The name may not be `.` or `..`: those survive
+ * encodeURIComponent and URL resolution would then rewrite the Hub request path,
+ * so the repo that gets validated would not be the id that gets saved.
+ */
+export const HUB_REPO_ID_RE = /^[A-Za-z0-9][\w.-]*\/(?!\.{1,2}$)[\w.-]+$/;
+
 export function getBrowserChatModelSetting(): BrowserChatModelSetting | null {
   const raw = readSetting<unknown>(BROWSER_CHAT_MODEL_KEY, null);
   if (!raw || typeof raw !== 'object') return null;
   const r = raw as Record<string, unknown>;
-  if (typeof r.repo !== 'string' || !/^[\w.-]+\/[\w.-]+$/.test(r.repo)) return null;
+  if (typeof r.repo !== 'string' || !HUB_REPO_ID_RE.test(r.repo)) return null;
   if (typeof r.revision !== 'string' || !SHA_RE.test(r.revision)) return null;
   if (!isOnnxDtype(r.dtype)) return null;
   return {

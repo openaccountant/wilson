@@ -10,6 +10,7 @@
 
 import {
   BROWSER_CHAT_MODEL_KEY,
+  HUB_REPO_ID_RE,
   MODEL_CACHE_COS_KEY,
   getBrowserChatModelSetting,
   getLocalChatModelConfig,
@@ -22,7 +23,6 @@ import { getModelsForProvider, WEBGPU_SINGLE_FILE_ONNX_MAX_BYTES } from '../util
 import { setSetting } from '../utils/config.js';
 
 const HUB = 'https://huggingface.co';
-const REPO_RE = /^[A-Za-z0-9][\w.-]*\/[\w.-]+$/;
 const SHA_RE = /^[0-9a-f]{40}$/;
 /** Hub pipeline tags whose chat models can run text-only in the text-generation pipeline. */
 const TEXT_CAPABLE_TAGS = new Set(['text-generation', 'image-text-to-text', 'any-to-any', 'text2text-generation']);
@@ -140,7 +140,7 @@ export async function validateBrowserModel(
     return result;
   };
 
-  if (!REPO_RE.test(repo)) return fail('Enter a Hugging Face model id like owner/name.');
+  if (!HUB_REPO_ID_RE.test(repo)) return fail('Enter a Hugging Face model id like owner/name.');
   const requested = input.revision === undefined || input.revision === null || input.revision === '' ? 'main' : input.revision;
   if (typeof requested !== 'string' || !(requested === 'main' || SHA_RE.test(requested))) {
     return fail('revision must be "main" or a 40-character commit sha.');

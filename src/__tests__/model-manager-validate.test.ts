@@ -116,11 +116,14 @@ describe('validateBrowserModel', () => {
 
   test('bad input never reaches the Hub', async () => {
     const hub = fakeHub();
-    for (const repo of ['', 'noslash', '../etc/passwd', 'a/b/c']) {
+    // 'someone/..' and 'someone/.' would re-point the Hub request path after URL resolution.
+    for (const repo of ['', 'noslash', '../etc/passwd', 'a/b/c', 'someone/..', 'someone/.', '../x', 'https://huggingface.co/someone/..']) {
       expect((await validateBrowserModel({ repo }, { fetch: hub.fetch })).ok).toBe(false);
     }
     expect((await validateBrowserModel({ repo: 'a/b', revision: 'v1' }, { fetch: hub.fetch })).ok).toBe(false);
     expect(hub.urls).toEqual([]);
+    // Dots inside a real name are still fine.
+    expect((await validateBrowserModel({ repo: 'me/v1.5..x' }, { fetch: fakeHub({ 'me/v1.5..x': { ...base } }).fetch })).ok).toBe(true);
   });
 
   test('multimodal tags pass when the architecture runs as text generation (Gemma 4 is any-to-any)', async () => {
