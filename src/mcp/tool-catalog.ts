@@ -789,6 +789,8 @@ export const STDIO_ONLY_TOOLS: McpToolDef[] = [
 
 const STDIO_ONLY_BY_NAME = new Map(STDIO_ONLY_TOOLS.map((t) => [t.name, t]));
 
+export const isStdioOnlyTool = (name: string): boolean => STDIO_ONLY_BY_NAME.has(name);
+
 /** A tool that has an owner policy: any catalog tool, or a stdio-only one. */
 export function getPolicyToolDef(name: string): McpToolDef | undefined {
   return CATALOG_BY_NAME.get(name) ?? STDIO_ONLY_BY_NAME.get(name);

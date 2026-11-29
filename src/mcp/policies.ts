@@ -17,7 +17,7 @@
  * auth-off (0) row, so enabling auth never undoes an Off. A viewer may only set policies on read tools.
  */
 import type { Database } from '../db/compat-sqlite.js';
-import { MCP_TOOL_CATALOG, STDIO_ONLY_TOOLS, getPolicyToolDef, isChangeTool, type McpToolDef, type ToolPolicy } from './tool-catalog.js';
+import { MCP_TOOL_CATALOG, STDIO_ONLY_TOOLS, isStdioOnlyTool, getPolicyToolDef, isChangeTool, type McpToolDef, type ToolPolicy } from './tool-catalog.js';
 import { isAgentAccessEnabled } from './global-state.js';
 import { lockFor } from '../dashboard/agent-access-model.js';
 import { markOperationStatus, type McpOperation, type Role } from './store.js';
@@ -79,6 +79,17 @@ function storedRow(db: Database, userKey: number, tool: string): Policy | null {
  * the moment the first account exists. A user's own choice always wins.
  */
 function storedPolicy(db: Database, userId: number | null, tool: string): Policy | null {
+  // A stdio-only tool (import_file) has no signed-in user at the call site, so it is one owner-wide setting: the most
+  // restrictive row of any user, the rule the stdio server enforces (importPolicyOff).
+  if (isStdioOnlyTool(tool)) {
+    const rows = db.prepare(`SELECT DISTINCT user_key FROM mcp_tool_policies WHERE tool_name = @tool`).all({ tool }) as Array<{ user_key: number }>;
+    let out: Policy | null = null;
+    for (const r of rows) {
+      const p = storedRow(db, r.user_key, tool);
+      if (p !== null) out = out === null ? p : mostRestrictivePolicy(out, p);
+    }
+    return out;
+  }
   const own = storedRow(db, userKeyOf(userId), tool);
   if (own !== null || userId === null) return own;
   return storedRow(db, 0, tool);
@@ -121,6 +132,8 @@ export function setPolicy(db: Database, actor: PolicyActor, tool: string, policy
     ON CONFLICT(user_key, tool_name) DO UPDATE SET policy = excluded.policy, updated_at = excluded.updated_at
   `);
   db.transaction(() => {
+    // One owner-wide setting for a stdio-only tool: drop every other user's row so the choice is what is enforced.
+    if (isStdioOnlyTool(def.name)) db.prepare(`DELETE FROM mcp_tool_policies WHERE tool_name = @tool AND user_key != @userKey`).run({ tool: def.name, userKey: userKeyOf(actor.userId) });
     for (const name of [def.name, ...retiredNamesFor(def.name)]) upsert.run({ userKey: userKeyOf(actor.userId), tool: name, policy: wanted });
   })();
   // Off beats a card that is already waiting: approving it later would run a tool the user has since turned off.
