@@ -148,6 +148,44 @@ describe('save, reset and update check', () => {
     expect(cfg.revision).toBe(getTransformersCatalogEntry('onnx-community/LFM3-1.7B-ONNX')!.revision!);
   });
 
+  const GEMMA = 'onnx-community/gemma-4-E2B-it-ONNX';
+
+  test('applying an update to a catalog repo keeps its vetted dtype (Gemma 4 stays q4, never q4f16)', async () => {
+    const latest = 'e'.repeat(40);
+    // The repo publishes q4f16 too, and q4f16 is first in the WebGPU chain.
+    expect(Object.keys(REPOS[GEMMA].files)).toContain('onnx/decoder_model_merged_q4f16.onnx');
+    const hub = fakeHub({ [GEMMA]: { mainSha: latest } });
+    const v = await validateBrowserModel({ repo: GEMMA, revision: latest }, { fetch: hub.fetch });
+    expect(v).toMatchObject({ ok: true, revision: latest, dtype: 'q4', catalog: true });
+    const r = await saveBrowserModel({ repo: GEMMA, revision: latest }, { fetch: hub.fetch });
+    expect(r.ok).toBe(true);
+    expect(getLocalChatModelConfig()).toMatchObject({ source: 'setting', repo: GEMMA, revision: latest, dtype: 'q4', displayName: 'Gemma 4 E2B (WebGPU)' });
+    // The size label is for the q4 files that will actually download.
+    expect(getLocalChatModelConfig().downloadSize).toBe(v.downloadSize!);
+  });
+
+  test('a pasted huggingface.co URL of a catalog repo gets the catalog pin and dtype', async () => {
+    const hub = fakeHub({ [GEMMA]: { mainSha: 'e'.repeat(40) } });
+    const r = await saveBrowserModel({ repo: `https://huggingface.co/${GEMMA}/tree/main` }, { fetch: hub.fetch });
+    expect(r.ok).toBe(true);
+    expect(getLocalChatModelConfig()).toMatchObject({
+      repo: GEMMA,
+      revision: getTransformersCatalogEntry(GEMMA)!.revision!,
+      dtype: 'q4',
+      displayName: 'Gemma 4 E2B (WebGPU)',
+      downloadSize: getTransformersCatalogEntry(GEMMA)!.downloadSize!,
+    });
+  });
+
+  test('a catalog repo revision that dropped the vetted weights is refused, not switched to another dtype', async () => {
+    const files = Object.fromEntries(Object.entries(REPOS[GEMMA].files).filter(([p]) => !/_q4\.onnx/.test(p)));
+    const hub = fakeHub({ [GEMMA]: { files } });
+    const r = await saveBrowserModel({ repo: GEMMA, revision: 'e'.repeat(40) }, { fetch: hub.fetch });
+    expect(r.ok).toBe(false);
+    expect(r.validation.errors[0]).toContain('q4 weights');
+    expect(getLocalChatModelConfig().source).toBe('fastModel');
+  });
+
   test('a custom repo is pinned to the sha main pointed at when it was added', async () => {
     const hub = fakeHub({ 'me/custom': { ...base, mainSha: 'e'.repeat(40) } });
     const r = await saveBrowserModel({ repo: 'me/custom' }, { fetch: hub.fetch });

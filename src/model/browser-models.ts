@@ -110,6 +110,11 @@ export function filesForDtype(paths: readonly string[], dtype: OnnxDtype): strin
   return paths.filter((p) => roots.some((r) => p === r || p.startsWith(`${r}_data`)));
 }
 
+/** The vetted WebGPU catalog entry for a normalized `owner/name`, if any. */
+function webgpuCatalogEntry(repo: string) {
+  return getModelsForProvider('transformers').find((m) => m.id === `transformers:${repo}` && m.device === 'webgpu');
+}
+
 export async function validateBrowserModel(
   input: { repo?: unknown; revision?: unknown },
   deps: { fetch?: HubFetch; hubUrl?: string } = {},
@@ -205,8 +210,19 @@ export async function validateBrowserModel(
   if (available.size === 0) return fail(`${repo} has no onnx/model*.onnx or onnx/decoder_model_merged*.onnx weights.`);
   const declared = configDtypeFor(config['transformers.js_config'], 'webgpu');
   const chain = DTYPE_FALLBACK_CHAIN.webgpu;
+  // A catalog repo keeps the dtype vetted on real GPUs at EVERY revision, not only its
+  // pin: Gemma 4 is q4 because q4f16 (first in the chain) overflows in fp16. A revision
+  // that dropped the vetted weights is refused rather than silently switched.
+  const catalogDtype = webgpuCatalogEntry(repo)?.dtype;
+  const vetted = isOnnxDtype(catalogDtype) ? catalogDtype : undefined;
+  if (vetted && !available.has(vetted)) {
+    return fail(
+      `This revision of ${repo} no longer publishes the ${vetted} weights Wilson vetted for it (it has ${[...available].join(', ')}). Keep the current revision.`,
+    );
+  }
   const dtype: OnnxDtype | undefined =
-    declared && available.has(declared) && (chain as readonly OnnxDtype[]).includes(declared) ? declared : chain.find((d) => available.has(d));
+    vetted ??
+    (declared && available.has(declared) && (chain as readonly OnnxDtype[]).includes(declared) ? declared : chain.find((d) => available.has(d)));
   if (!dtype) {
     return fail(`None of ${repo}'s ONNX weights (${[...available].join(', ')}) run on WebGPU (needs ${chain.join(' / ')}).`);
   }
@@ -260,23 +276,24 @@ export function browserModelsOverview(): BrowserModelsOverview {
   };
 }
 
-/** Validate then save. A catalog repo keeps its vetted pin unless a revision is given. */
+/**
+ * Validate then save. A catalog repo keeps its vetted pin unless a revision is given,
+ * and its vetted dtype at any revision (validateBrowserModel picks it).
+ */
 export async function saveBrowserModel(
   input: { repo?: unknown; revision?: unknown },
   deps: { fetch?: HubFetch; hubUrl?: string } = {},
 ): Promise<{ ok: true; saved: BrowserChatModelSetting; validation: BrowserModelValidation } | { ok: false; validation: BrowserModelValidation }> {
-  const repoIn = typeof input.repo === 'string' ? input.repo.trim() : '';
-  const catalogEntry = getModelsForProvider('transformers').find((m) => m.id === `transformers:${repoIn}` && m.device === 'webgpu');
+  // Normalized first: a pasted huggingface.co URL must find its catalog entry too.
+  const repo = normalizeRepoInput(input.repo);
+  const catalogEntry = webgpuCatalogEntry(repo);
   const revision = input.revision ?? catalogEntry?.revision;
-  const validation = await validateBrowserModel({ repo: repoIn, revision }, deps);
+  const validation = await validateBrowserModel({ repo, revision }, deps);
   if (!validation.ok || !validation.revision || !validation.dtype) return { ok: false, validation };
-  // The catalog's dtype pin is vetted on real GPUs; keep it when the repo still publishes it.
-  const dtype: OnnxDtype =
-    catalogEntry?.dtype && isOnnxDtype(catalogEntry.dtype) && validation.revision === catalogEntry.revision ? catalogEntry.dtype : validation.dtype;
   const saved: BrowserChatModelSetting = {
     repo: validation.repo,
     revision: validation.revision,
-    dtype,
+    dtype: validation.dtype,
     ...(catalogEntry ? { displayName: catalogEntry.displayName } : {}),
     ...(catalogEntry?.downloadSize && validation.revision === catalogEntry.revision
       ? { downloadSize: catalogEntry.downloadSize }
