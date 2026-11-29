@@ -24,8 +24,10 @@ import { resolveProvider } from '../providers.js';
 import { isChatProviderLocal } from './local-handoff.js';
 import { modelLocality } from '../model/locality.js';
 import { formatCategorizeSummary, parseCategorizeResult } from '../tools/categorize/summary.js';
-import { canWrite, getUser, onAuthEnabled, onWriteRevoked, type DashboardUser } from './auth.js';
+import { canWrite, getUser, mayUseChatSession, onAuthEnabled, onWriteRevoked, type DashboardUser } from './auth.js';
 import { ensureHandoffSecret, setHandoffReplayDb } from '../training/handoff-tag.js';
+import { isAgentAccessEnabled } from '../mcp/global-state.js';
+import { CHAT_AGENT_ACCESS_OFF_ANSWER } from './ui/src/lib/agentAccessCopy.js';
 
 /** The dashboard user a chat run belongs to (auth on); null when auth is off. */
 export type ChatUser = Pick<DashboardUser, 'id' | 'role'>;
@@ -83,6 +85,18 @@ export function serverChatModelInfo(): ServerChatModelInfo {
  */
 export function nextChatModelInfo(): ServerChatModelInfo {
   return chatModelInfo(() => getConfiguredModel());
+}
+
+/**
+ * The model id the next dashboard turn would use (the saved setting), for the Chat opt-in copy
+ * ("questions go to <model>"). Null when the settings cannot be read.
+ */
+export function nextChatModelId(): string | null {
+  try {
+    return getConfiguredModel().model || null;
+  } catch {
+    return null;
+  }
 }
 
 /** What /api/chat reports about the server agent's model (chat-provenance.ts ServerModelInfo). */
@@ -224,6 +238,18 @@ function runMayWrite(db: Database | null, owner: ChatUser | null): boolean {
   }
 }
 
+/**
+ * Whether Wilson's own Chat may run any tool (read or write) right now: the Agent access switch
+ * (Settings → Agent access, src/mcp/global-state.ts). Process-global, kept outside every profile, so it holds across
+ * profile switches exactly as it does for MCP clients (TM-8.8/TM-8.9). Asked at every point a chat tool would run:
+ * the start of each message and "/categorize", every tool call (approval-gate.ts `mayUseTools`), every write a
+ * tool makes in batches (`mayWrite`), each poll and each approval of a pending card, and once more before an answer
+ * is returned, so a switch turned off mid-conversation stops the next step and drops what the run read.
+ */
+export function chatMayUseTools(): boolean {
+  return isAgentAccessEnabled();
+}
+
 /** Deterministic JSON (object keys sorted at every level). */
 function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
@@ -300,6 +326,14 @@ export function getPendingChatOperation(
   }
   if (!runner || !current || !requestId) return null;
 
+  // Agent access was switched off while the request waited: it can never be approved, so deny it now and take its
+  // card off the queue, for every viewer and every role.
+  if (!chatMayUseTools()) {
+    retireBinding(db, 'kill_switch');
+    runner.respondToApproval('deny', requestId);
+    return null;
+  }
+
   // The run's owner can no longer write (demoted or deactivated since the request was raised, by any path): the
   // request can never be approved, so deny it now instead of leaving it waiting out the chat deadline (#165).
   if (chatRunOwner && !runMayWrite(chatDb, chatRunOwner)) {
@@ -361,7 +395,7 @@ export function getPendingChatOperation(
 
 export type ChatOperationResult =
   | { ok: true; status: 'committed' | 'rejected' }
-  | { ok: false; error: string };
+  | { ok: false; error: string; code?: 'kill_switch' };
 
 const STALE_CARD_ERROR =
   'This approval is no longer pending — the request it was created for was cancelled, answered or replaced. Nothing was changed.';
@@ -421,6 +455,12 @@ export function respondToChatOperation(db: Database, operationId: string, decisi
   if (!exact) {
     retireBinding(db, 'request no longer pending');
     return { ok: false, error: STALE_CARD_ERROR };
+  }
+  // Approving runs a chat tool: Agent access must be on now, not just when the card was raised.
+  if (decision !== 'deny' && !chatMayUseTools()) {
+    retireBinding(db, 'kill_switch');
+    runner.respondToApproval('deny', b.requestId);
+    return { ok: false, error: CHAT_AGENT_ACCESS_OFF_ANSWER, code: 'kill_switch' };
   }
   // Approving runs the owner's write: it needs the owner's write rights now, not when the card was raised (#165).
   if (decision !== 'deny' && !runMayWrite(chatDb, chatRunOwner)) {
@@ -534,6 +574,23 @@ export function revokeChatWritesForUser(db: Database, userId: number): boolean {
   return true;
 }
 
+/**
+ * Agent access was just switched off (PUT /api/mcp/settings): the chat run in flight, if any, stops now. Its pending
+ * approval is denied and its card taken off the queue, and a "/categorize" is aborted before its next batch. Not
+ * scoped to a profile or user: the switch is process-global. Every tool call, write and approval re-checks the switch
+ * on its own as well, so a flip made outside this process (the file edited by hand) is honoured at the next step.
+ * Returns true when a run was stopped.
+ */
+export function stopChatForKillSwitch(): boolean {
+  if (!activeChatRun || !cancelActiveRun) {
+    retireBinding(chatDb, 'kill_switch');
+    return false;
+  }
+  retireBinding(chatDb, 'kill_switch');
+  cancelActiveRun();
+  return true;
+}
+
 // deactivateUser and setUserRole call this (a hook, because auth.ts cannot import this module), so no caller of
 // either can forget the run: deactivation cancels it (#159), a demotion strips its writes (#165). The user's
 // 'allow-session' approvals are dropped either way, run or not, so a user given write rights back later in the
@@ -624,7 +681,9 @@ export function initChatSession(db: Database): void {
 
 /**
  * Handle a chat message from the dashboard UI.
- * If sessionId is provided, messages are appended to that session.
+ * If sessionId is provided, messages are appended to that session. Without one, the turn continues the current
+ * conversation, unless `newSession` says the caller shows an empty one (the Chat tab's first message or "+ New Chat"):
+ * then it starts a new session with no earlier turns in the model's prompt.
  * Returns the agent's response text.
  *
  * Slash commands are expanded first (chat-commands.ts); help, usage errors
@@ -633,8 +692,8 @@ export function initChatSession(db: Database): void {
  * query — runQuery only takes a string, and this keeps the ids in history.
  */
 export async function handleChatMessage(
-  query: string, sessionId?: string, contextBlock?: string, options: { user?: ChatUser | null; db?: Database } = {}
-): Promise<{ answer: string; sessionId: string | null; busy?: true; stale?: true; failed?: true }> {
+  query: string, sessionId?: string, contextBlock?: string, options: { user?: ChatUser | null; db?: Database; newSession?: boolean } = {}
+): Promise<{ answer: string; sessionId: string | null; busy?: true; stale?: true; failed?: true; agentAccessOff?: true }> {
   const user = options.user ?? null;
   // The runner and the agent tools are bound to the CURRENT profile's db (initChatSession). A caller that
   // authenticated against a different db (a request that outlived a profile switch) must not run on this one.
@@ -648,23 +707,29 @@ export async function handleChatMessage(
   const readOnlyUser = user !== null && !canWrite(user.role);
   const expansion = expandSlashCommand(query);
   if ('direct' in expansion) {
-    return { answer: expansion.direct, sessionId: sessionId ?? chatHistory?.getSessionId() ?? null };
+    return { answer: expansion.direct, sessionId: callerSessionId(sessionId, user) };
+  }
+  // Agent access is off: no chat tool may read or write the user's data, and a model turn without tools makes numbers
+  // up, so the model is not called at all. Local help (the `direct` answers above) still works. Same for every role.
+  if (!chatMayUseTools()) {
+    logger.info(`Dashboard chat: refused a turn while agent access is off`);
+    return accessOffReply(sessionId, user);
   }
   if ('action' in expansion && readOnlyUser) {
-    return { answer: viewerCannotWrite(user!, '/categorize'), sessionId: sessionId ?? chatHistory?.getSessionId() ?? null };
+    return { answer: viewerCannotWrite(user!, '/categorize'), sessionId: callerSessionId(sessionId, user) };
   }
   if ('action' in expansion) {
     // "/categorize" is a run like any other message: one at a time, owned by whoever typed it, and cancellable
     // (deactivation of its owner, auth switched on under an anonymous run, a replaced session).
     if (activeChatRun) {
       logger.warn(`Dashboard chat: refused /categorize while another run is active`);
-      return { answer: CHAT_BUSY_MESSAGE, sessionId: sessionId ?? chatHistory?.getSessionId() ?? null, busy: true };
+      return { answer: CHAT_BUSY_MESSAGE, sessionId: callerSessionId(sessionId, user), busy: true };
     }
     const controller = new AbortController();
     const runDb = chatDb;
-    // Asked before each batch writes (#165): an owner who lost write rights stops the run there.
+    // Asked before each batch writes (#165): an owner who lost write rights, or Agent access switched off, stops it.
     const mayWrite = () => {
-      if (runMayWrite(runDb, user)) return true;
+      if (chatMayUseTools() && runMayWrite(runDb, user)) return true;
       controller.abort();
       return false;
     };
@@ -683,9 +748,10 @@ export async function handleChatMessage(
     // A run in which the model answered no batch (it could not be reached, the tool failed) is marked like a
     // failed agent turn, so no provenance badge claims a model answered it (#177).
     const outcome = await categorizing;
+    if (!chatMayUseTools()) return accessOffReply(sessionId, user);
     return {
       answer: outcome.answer,
-      sessionId: sessionId ?? chatHistory?.getSessionId() ?? null,
+      sessionId: callerSessionId(sessionId, user),
       ...(outcome.failed ? { failed: true as const } : {}),
     };
   }
@@ -700,7 +766,7 @@ export async function handleChatMessage(
   // the shared runner or history (model refresh, session switch).
   if (activeChatRun) {
     logger.warn(`Dashboard chat: refused a concurrent message while another run is active`);
-    return { answer: CHAT_BUSY_MESSAGE, sessionId: sessionId ?? chatHistory.getSessionId() ?? null, busy: true };
+    return { answer: CHAT_BUSY_MESSAGE, sessionId: callerSessionId(sessionId, user), busy: true };
   }
 
   // Per-message resolution: a chat-model change (panel write, TUI /model
@@ -709,9 +775,17 @@ export async function handleChatMessage(
   // summarize/relevance consumers follow chatHistory's model.
   refreshChatModel();
 
+  // The in-memory conversation follows the session owner too (not only the DB rows): a turn by another user, or in
+  // another session, starts from an empty history, so nobody's turns reach another user's agent prompt.
+  chatHistory.scopeContext(user?.id ?? null, sessionId ?? null);
   if (sessionId) {
     chatHistory.setSessionId(sessionId);
     logger.debug(`Dashboard chat: switched to session ${sessionId}`);
+  } else if (options.newSession) {
+    chatHistory.startSession(user?.id ?? null);
+  } else if (user && !callerSessionId(undefined, user)) {
+    // No session named and the current one is another user's: this user's turn starts a session of their own.
+    chatHistory.startSession(user.id);
   }
 
   logger.info(`Dashboard chat query`, { query: query.slice(0, 200), sessionId: sessionId ?? chatHistory.getSessionId() });
@@ -729,8 +803,13 @@ export async function handleChatMessage(
   };
   // A writer's run re-checks its owner at every write it makes (#165), so rights lost mid-run are honoured.
   // Its 'allow-session' approvals are its owner's alone (#172); with auth off the owner is null, as before.
-  const mayWrite = () => runMayWrite(runDb, user);
-  const run = runner.runQuery(query, readOnlyUser ? { approvals: 'deny' } : { mayWrite, userId: user?.id ?? null });
+  const mayWrite = () => chatMayUseTools() && runMayWrite(runDb, user);
+  // Every tool call, read or write, asks the Agent access switch again at the moment it would run.
+  const mayUseTools = chatMayUseTools;
+  const run = runner.runQuery(
+    query,
+    readOnlyUser ? { approvals: 'deny', mayUseTools } : { mayWrite, mayUseTools, userId: user?.id ?? null },
+  );
   const settled: Promise<void> = run.then(
     () => {},
     () => {},
@@ -752,6 +831,13 @@ export async function handleChatMessage(
     });
     const result = await Promise.race([run, timedOut]);
     const durationMs = Date.now() - startTime;
+    // Switched off while the run was in flight: its next tool call was refused (or it was stopped by
+    // stopChatForKillSwitch), and whatever it read before the flip is dropped, not answered from.
+    if (!chatMayUseTools()) {
+      if (result === 'timeout') runner.cancelExecution();
+      logger.info(`Dashboard chat: run ended by agent access being switched off`, { durationMs: Date.now() - startTime });
+      return accessOffReply(undefined, user, chatHistory.getSessionId() ?? null);
+    }
     if (result === 'timeout') {
       // Stops the agent loop and denies any pending approval (its card is
       // expired by the runner change listener). An in-flight local inference
@@ -796,6 +882,26 @@ export async function handleChatMessage(
   } finally {
     clearTimeout(deadline);
   }
+}
+
+/**
+ * The session a reply names: the one the caller sent or, if none, the server's current session only when the caller
+ * may use it (auth.ts mayUseChatSession). A user is never handed, and never appends to, another user's session.
+ */
+function callerSessionId(sessionId: string | undefined, user: ChatUser | null): string | null {
+  if (sessionId) return sessionId;
+  const current = chatHistory?.getSessionId() ?? null;
+  return current && (!user || (chatDb !== null && mayUseChatSession(chatDb, current, user))) ? current : null;
+}
+
+/**
+ * The reply to a chat turn while Agent access is off. No model answered it (so no provenance badge), and
+ * `agentAccessOff` lets the Chat tab show its notice by the composer at once.
+ */
+function accessOffReply(
+  sessionId: string | undefined, user: ChatUser | null, session: string | null = callerSessionId(sessionId, user),
+): { answer: string; sessionId: string | null; failed: true; agentAccessOff: true } {
+  return { answer: CHAT_AGENT_ACCESS_OFF_ANSWER, sessionId: session, failed: true, agentAccessOff: true };
 }
 
 /** Answer for a write a read-only dashboard user asked for (#156). */

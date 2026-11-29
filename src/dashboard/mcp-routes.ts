@@ -27,13 +27,13 @@ import type { z } from 'zod';
 import type { Database } from '../db/compat-sqlite.js';
 import { canWrite, isAuthEnabled, type DashboardUser } from './auth.js';
 import { getCurrentProfileName } from './db-manager.js';
-import { expireChatOperation, getPendingChatOperation, respondToChatOperation } from './chat.js';
+import { expireChatOperation, getPendingChatOperation, respondToChatOperation, stopChatForKillSwitch } from './chat.js';
 import {
   listCatalog,
   grantLocalAccess,
   listActiveGrants,
   revokeLocalGrant,
-  revokeAllForSession,
+  revokeAllForProfile,
   exposedTools,
   callTool,
   checkGrantCreationRate,
@@ -53,7 +53,7 @@ import {
 } from '../mcp/engine.js';
 import { clearReadOutcome, isOperationExpired, type McpGrant, type McpOperation } from '../mcp/store.js';
 import { toAgentOperationView, toAgentResolvedView, toOperationView, type OperationViewer } from '../mcp/operation-view.js';
-import { clientTokenName, listClientTokens, mintClientToken, revokeClientToken, rotateClientToken, updateClientTokenTools } from '../mcp/client-tokens.js';
+import { clientTokenName, listClientTokens, mintClientToken, revokeClientToken, rotateClientToken } from '../mcp/client-tokens.js';
 import { listPolicies, setPolicy } from '../mcp/policies.js';
 import { buildAgentState } from '../mcp/agent-state.js';
 import { setGrantTtlMinutes, setJudgeDailyLimit } from '../mcp/agent-settings.js';
@@ -66,7 +66,6 @@ import {
   AuditQuery,
   CallBody,
   ClientTokenBody,
-  ClientTokenToolsBody,
   GrantsBody,
   PolicyBody,
   RevokeSessionBody,
@@ -371,7 +370,7 @@ export async function handleMcpRoute(req: Request, url: URL, path: string, ctx: 
     if (!s.session) return SESSION_REQUIRED(headers);
     const scope = deriveScope(req, ctx, s.session);
     if (!scope) return ORIGIN_REQUIRED(headers);
-    const count = revokeAllForSession(activeDb, scope, { anyOwner: adminActsOnAnyGrant(ctx) });
+    const count = revokeAllForProfile(activeDb, scope, { anyOwner: adminActsOnAnyGrant(ctx) });
     return json({ revoked: count }, 200, withDeprecation(headers, s.deprecated));
   }
 
@@ -464,6 +463,8 @@ export async function handleMcpRoute(req: Request, url: URL, path: string, ctx: 
       // A chat card answers only the exact request it was created for; a
       // stale one is refused (409) and changes nothing.
       const result = respondToChatOperation(activeDb, id, 'allow-once');
+      // Agent access was switched off while the card waited: the request was denied, nothing ran.
+      if (!result.ok && result.code === 'kill_switch') return errorResponse(403, 'kill_switch', result.error, headers);
       if (!result.ok) return json({ error: result.error, outcome: 'stale' }, 409, headers);
       return json({ outcome: result.status }, 200, headers);
     }
@@ -515,7 +516,7 @@ export async function handleMcpRoute(req: Request, url: URL, path: string, ctx: 
 
   if (path === '/api/mcp/client-tokens' && req.method === 'GET') {
     // Never the plaintext, never the hash: listClientTokens returns neither.
-    return json({ tokens: listClientTokens(activeDb, actor) }, 200, headers);
+    return json({ tokens: listClientTokens(activeDb, actor, getCurrentProfileName()) }, 200, headers);
   }
 
   if (path === '/api/mcp/client-tokens' && req.method === 'POST') {
@@ -556,18 +557,6 @@ export async function handleMcpRoute(req: Request, url: URL, path: string, ctx: 
     return json({ token: rotated.token, meta: rotated.meta }, 200, { ...headers, 'Cache-Control': 'no-store' });
   }
 
-  const tokenToolsMatch = path.match(/^\/api\/mcp\/client-tokens\/([^/]+)\/tools$/);
-  if (tokenToolsMatch && req.method === 'PUT') {
-    const noProof = browserProof(req, ctx);
-    if (noProof) return noProof;
-    const body = await readBody(req, ClientTokenToolsBody, headers);
-    if (!body.ok) return body.response;
-    const updated = updateClientTokenTools(activeDb, tokenToolsMatch[1], actor, body.data.tools, getCurrentProfileName());
-    if (!updated) return NOT_FOUND(headers);
-    if (!updated.ok) return errorResponse(updated.status, updated.code, updated.error, headers);
-    return json({ meta: updated.meta }, 200, headers);
-  }
-
   // ── Agent access control center (P1): one state, the kill switch, policies ───
 
   if (path === '/api/mcp/state' && req.method === 'GET') {
@@ -599,6 +588,8 @@ export async function handleMcpRoute(req: Request, url: URL, path: string, ctx: 
     // Only a real change flips the switch: turning off an already-off switch must not move the epoch.
     if (body.data.enabled !== undefined && body.data.enabled !== isAgentAccessEnabled()) {
       setKillSwitch(activeDb, body.data.enabled);
+      // The switch covers Wilson's own Chat too: a chat run in flight stops now and its pending card is denied.
+      if (!body.data.enabled) stopChatForKillSwitch();
     }
     const scope = deriveScope(req, ctx, s.session ?? '');
     if (!scope) return ORIGIN_REQUIRED(headers);

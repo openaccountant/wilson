@@ -1,11 +1,14 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import {
-  callServerTool, callServerToolAnswer, createBridgeSession, createReconcileScheduler, desiredTools, executePageTool, executeServerTool, grantForCall,
+  callServerTool, callServerToolAnswer, createBridgeSession, createReconcileScheduler, desiredTools, executeFormStandIn, executePageTool, executeServerTool, grantForCall, standInNames, waitUntil,
   isUnauthorizedError, liveSetFor, reconcile, registerLiveTools, liveToolsSignature, revokedToolError, sessionChangeFromEvent, sessionChangeFromStorage,
   staleGrantRefusal, SESSION_HEADER,
+  executionKind, type AutoOpen,
   type ServerCallDeps, type LiveToolDescriptor, type PageToolRuntime,
 } from '../dashboard/webmcp-bridge-core.js';
+import { handleDeclarativeSubmit, type SubmitEventLike } from '../dashboard/declarative-submit-core.js';
+import { navigateRefusalResult } from '../dashboard/webmcp-page-tools-core.js';
 import { WILSON_AUTH_SESSION_EVENT, dispatchAuthSession } from '../dashboard/webmcp-session.js';
 import { ToolCallError } from '../dashboard/webmcp-tool-error.js';
 import { KILL_SWITCH_MESSAGE } from '../mcp/global-state.js';
@@ -395,21 +398,31 @@ describe('registerLiveTools (what the bridge hands to registerTool)', () => {
     expect(registered.size).toBe(0);
   });
 
-  test('declarative-exposure tools are never passed to registerTool', async () => {
+  test('a declarative tool is passed to registerTool only as its stand-in, while its form is not showing', async () => {
     const all = MCP_TOOL_CATALOG.filter((d) => d.transports.includes('webmcp')).map((d) => d.name);
-    // Every tab showing in turn, with every page handler mounted: still no declarative tool is ever registered.
-    const seen = new Set<string>();
-    for (const tab of ['transactions', 'review', 'goals', 'forecast', 'llm']) {
-      const h = harness(liveFromCatalog(all), new Map(), { activeTab: tab, hasHandler: () => true });
-      await h.run();
-      h.registeredNames.forEach((n) => seen.add(n));
-    }
     const declarative = MCP_TOOL_CATALOG.filter((d) => d.exposure === 'declarative').map((d) => d.name);
+    const imperative = MCP_TOOL_CATALOG.filter((d) => d.exposure === 'imperative' && d.transports.includes('webmcp')).map((d) => d.name);
     expect(declarative.length).toBeGreaterThanOrEqual(5);
-    for (const name of declarative) expect(seen.has(name), name).toBe(false);
-    for (const name of MCP_TOOL_CATALOG.filter((d) => d.exposure === 'imperative' && d.transports.includes('webmcp')).map((d) => d.name)) {
-      expect(seen.has(name), name).toBe(true);
+    for (const tab of ['overview', 'transactions', 'review', 'goals', 'forecast', 'llm']) {
+      // Every form showing (its runner mounted): the forms expose themselves, the bridge registers none of them.
+      const shown = harness(liveFromCatalog(all), new Map(), { activeTab: tab, hasHandler: () => true });
+      await shown.run();
+      for (const name of declarative) expect(shown.registeredNames.includes(name), name).toBe(false);
+      for (const name of imperative) expect(shown.registeredNames.includes(name), `${name} on ${tab}`).toBe(true);
+      // No form showing (only the global page handlers are mounted): every declarative tool has its stand-in.
+      const away = harness(liveFromCatalog(all), new Map(), { activeTab: tab, hasHandler: (n) => n === 'open_tab' || n === 'get_page_context' });
+      await away.run();
+      for (const name of [...declarative, ...imperative]) expect(away.registeredNames.includes(name), `${name} on ${tab}`).toBe(true);
+      // One name, one registration.
+      expect(new Set(away.registeredNames).size).toBe(away.registeredNames.length);
     }
+  });
+
+  test('the stand-ins are the declarative names that are registered (what the forms are told)', async () => {
+    const live = liveFromCatalog(['search_transactions', 'fill_transaction_filters', 'set_budget']);
+    const h = harness(live, new Map(), { activeTab: 'goals', hasHandler: (n) => n === 'set_budget' });
+    await h.run();
+    expect(standInNames(live, h.registered.keys())).toEqual(['fill_transaction_filters']);
   });
 
   test('no tool name is registered both imperatively and declaratively', () => {
@@ -419,13 +432,14 @@ describe('registerLiveTools (what the bridge hands to registerTool)', () => {
     for (const def of MCP_TOOL_CATALOG) expect(['imperative', 'declarative']).toContain(def.exposure);
   });
 
-  test('a tool that stops being live is aborted; a declarative one that was never registered is left alone', async () => {
+  test('a tool that stops being live is aborted; a declarative one whose form shows was never registered and is left alone', async () => {
     const registered = new Map<string, AbortController>();
-    const first = harness(liveFromCatalog(['search_transactions', 'resolve_review_item']), registered);
+    const formShows = { activeTab: 'review', hasHandler: (n: string) => n === 'resolve_review_item' };
+    const first = harness(liveFromCatalog(['search_transactions', 'resolve_review_item']), registered, formShows);
     await first.run();
     expect([...registered.keys()]).toEqual(['search_transactions']);
     const controller = registered.get('search_transactions')!;
-    const second = harness(liveFromCatalog(['resolve_review_item']), registered);
+    const second = harness(liveFromCatalog(['resolve_review_item']), registered, formShows);
     await second.run();
     expect(controller.signal.aborted).toBe(true);
     expect(registered.size).toBe(0);
@@ -450,7 +464,7 @@ describe('registerLiveTools (what the bridge hands to registerTool)', () => {
   });
 });
 
-describe('desiredTools (live ∧ imperative ∧ on this surface ∧ has a handler)', () => {
+describe('desiredTools (every live tool, on every tab)', () => {
   const tool = (name: string, extra: Partial<LiveToolDescriptor> = {}): LiveToolDescriptor => ({
     name,
     description: name,
@@ -469,24 +483,29 @@ describe('desiredTools (live ∧ imperative ∧ on this surface ∧ has a handle
     expect(desiredTools(tools, { activeTab: 'goals' }).map((t) => t.name)).toEqual(['g']);
   });
 
-  test("a tab's tool is wanted only while that tab shows", () => {
-    const tools = [tool('t', { surface: { tab: 'review' } })];
-    expect(desiredTools(tools, {})).toEqual([]);
-    expect(desiredTools(tools, { activeTab: 'transactions' })).toEqual([]);
-    expect(desiredTools(tools, { activeTab: 'review' }).map((t) => t.name)).toEqual(['t']);
+  test("a tab's tool is wanted on every tab, its own and the others (a call from elsewhere opens it)", () => {
+    const tools = [tool('t', { surface: { tab: 'review' } }), tool('tp', { classification: 'page', surface: { tab: 'review' } })];
+    expect(desiredTools(tools, {}).map((t) => t.name)).toEqual(['t', 'tp']);
+    expect(desiredTools(tools, { activeTab: 'transactions', hasHandler: () => false }).map((t) => t.name)).toEqual(['t', 'tp']);
+    expect(desiredTools(tools, { activeTab: 'review', hasHandler: () => true }).map((t) => t.name)).toEqual(['t', 'tp']);
   });
 
-  test('a page tool also needs a mounted handler; a server read does not', () => {
+  test('a global page tool needs a mounted handler; a server read and a tab page tool do not', () => {
     const page = tool('p', { classification: 'page' });
+    const tabPage = tool('tp', { classification: 'page', surface: { tab: 'transactions' } });
     const read = tool('r');
-    expect(desiredTools([page, read], { hasHandler: () => false }).map((t) => t.name)).toEqual(['r']);
-    expect(desiredTools([page, read], { hasHandler: (n) => n === 'p' }).map((t) => t.name)).toEqual(['p', 'r']);
-    // No view of the handlers at all (the React build is not there): a page tool has nothing to run.
+    expect(desiredTools([page, tabPage, read], { hasHandler: () => false }).map((t) => t.name)).toEqual(['tp', 'r']);
+    expect(desiredTools([page, tabPage, read], { hasHandler: (n) => n === 'p' }).map((t) => t.name)).toEqual(['p', 'tp', 'r']);
+    // No view of the handlers at all (the React build is not there): a global page tool has nothing to run.
     expect(desiredTools([page], {})).toEqual([]);
   });
 
-  test('declarative tools are never wanted', () => {
-    expect(desiredTools([tool('d', { exposure: 'declarative' })], { activeTab: 'goals', hasHandler: () => true })).toEqual([]);
+  test("a declarative tool's stand-in is wanted unless its form shows (its runner is mounted on the active tab)", () => {
+    const d = tool('d', { exposure: 'declarative', surface: { tab: 'goals' } });
+    expect(desiredTools([d], { activeTab: 'goals', hasHandler: () => true })).toEqual([]);
+    expect(desiredTools([d], { activeTab: 'goals', hasHandler: () => false }).map((t) => t.name)).toEqual(['d']);
+    expect(desiredTools([d], { activeTab: 'overview', hasHandler: () => false }).map((t) => t.name)).toEqual(['d']);
+    expect(desiredTools([d], {}).map((t) => t.name)).toEqual(['d']);
   });
 
   test('a descriptor from a server that sends no surface counts as global', () => {
@@ -513,7 +532,7 @@ class FakeModelContext {
   }
 }
 
-describe('tab-scoped registration (the bridge owns registerTool)', () => {
+describe('registration on every tab (the bridge owns registerTool)', () => {
   const live = (names: string[]): LiveToolDescriptor[] =>
     names.map((name) => {
       const def = MCP_TOOL_CATALOG.find((d) => d.name === name)!;
@@ -558,26 +577,45 @@ describe('tab-scoped registration (the bridge owns registerTool)', () => {
     };
   }
 
-  test("tab change aborts the old tab's tools and registers the new tab's live tools in one reconcile", async () => {
+  test('a tab change registers and aborts nothing: every granted tool stays listed, with the same registration', async () => {
     const b = bridge(GRANTED);
-    b.mount('open_tab', 'get_page_context', 'open_transaction', 'open_review_item');
+    b.mount('open_tab', 'get_page_context', 'open_transaction');
     b.setTab('transactions');
     await b.reconcileNow();
-    expect(b.mc.names()).toEqual(['get_page_context', 'open_tab', 'open_transaction', 'search_transactions']);
-    const globalController = b.registered.get('open_tab')!;
-    const oldTabController = b.registered.get('open_transaction')!;
+    const all = ['get_page_context', 'list_review_items', 'open_review_item', 'open_tab', 'open_transaction', 'search_transactions'];
+    expect(b.mc.names()).toEqual(all);
+    const controllers = new Map(b.registered);
 
     const before = b.mc.toolchange;
     b.unmount('open_transaction'); // the old tab's component unmounted...
-    b.setTab('review'); //            ...and the new one is showing
-    await b.reconcileNow(); //        ONE reconcile does both halves
-    expect(oldTabController.signal.aborted).toBe(true);
-    expect(b.mc.names()).toEqual(['get_page_context', 'list_review_items', 'open_review_item', 'open_tab', 'search_transactions']);
-    // The global tools were not touched: same controllers, never re-registered.
-    expect(b.registered.get('open_tab')).toBe(globalController);
-    expect(globalController.signal.aborted).toBe(false);
-    // toolchange: one removal and two additions, nothing else.
-    expect(b.mc.toolchange - before).toBe(3);
+    b.mount('open_review_item'); //   ...the new one mounted its handler...
+    b.setTab('review'); //            ...and it is showing
+    await b.reconcileNow();
+    expect(b.mc.names()).toEqual(all);
+    for (const [name, c] of controllers) {
+      expect(b.registered.get(name), name).toBe(c);
+      expect(c.signal.aborted).toBe(false);
+    }
+    // No toolchange at all: a client that cached the list after open_tab still has the right one.
+    expect(b.mc.toolchange - before).toBe(0);
+  });
+
+  test("a declarative tool swaps cleanly: its stand-in goes when its form shows and comes back when it does not, never both", async () => {
+    const b = bridge(['open_tab', 'fill_transaction_filters']);
+    b.mount('open_tab');
+    b.setTab('llm');
+    await b.reconcileNow();
+    expect(b.mc.names()).toEqual(['fill_transaction_filters', 'open_tab']); // the stand-in, off its tab
+    const standIn = b.registered.get('fill_transaction_filters')!;
+    b.setTab('transactions');
+    b.mount('fill_transaction_filters'); // the form mounted and loaded its lists: its runner is there
+    await b.reconcileNow();
+    expect(standIn.signal.aborted).toBe(true); // gone before the form advertises the same name
+    expect(b.mc.names()).toEqual(['open_tab']);
+    b.unmount('fill_transaction_filters');
+    b.setTab('overview');
+    await b.reconcileNow();
+    expect(b.mc.names()).toEqual(['fill_transaction_filters', 'open_tab']);
   });
 
   test('a repeat reconcile with nothing changed registers and aborts nothing (no duplicate-registration errors)', async () => {
@@ -601,14 +639,14 @@ describe('tab-scoped registration (the bridge owns registerTool)', () => {
     }
   });
 
-  test('a granted page tool without a mounted handler is not registered, and appears once its handler does', async () => {
+  test('a granted global page tool without a mounted handler is not registered, and appears once its handler does; a tab page tool is there either way', async () => {
     const b = bridge(GRANTED);
     b.setTab('transactions');
     await b.reconcileNow();
-    expect(b.mc.names()).toEqual(['search_transactions']);
-    b.mount('open_transaction');
+    expect(b.mc.names()).toEqual(['list_review_items', 'open_review_item', 'open_transaction', 'search_transactions']);
+    b.mount('open_tab');
     await b.reconcileNow();
-    expect(b.mc.names()).toEqual(['open_transaction', 'search_transactions']);
+    expect(b.mc.names()).toEqual(['list_review_items', 'open_review_item', 'open_tab', 'open_transaction', 'search_transactions']);
   });
 
   test('the kill switch (the server answers no tools) aborts everything, page tools included', async () => {
@@ -632,20 +670,21 @@ describe('tab-scoped registration (the bridge owns registerTool)', () => {
     await b.reconcileNow();
     b.setTools(GRANTED.filter((n) => n !== 'open_transaction'));
     await b.reconcileNow();
-    expect(b.mc.names()).toEqual(['open_tab', 'search_transactions']);
+    expect(b.mc.names()).toEqual(['list_review_items', 'open_review_item', 'open_tab', 'search_transactions']);
   });
 
-  test('an unregistered-then-needed tool is registered fresh (a tab revisited)', async () => {
+  test('a revoked-then-regranted tool is registered fresh', async () => {
     const b = bridge(GRANTED);
-    b.mount('open_review_item');
     b.setTab('review');
     await b.reconcileNow();
-    b.setTab('overview');
+    const first = b.registered.get('open_review_item')!;
+    b.setTools(GRANTED.filter((n) => n !== 'open_review_item'));
     await b.reconcileNow();
-    expect(b.mc.names()).toEqual(['search_transactions']);
-    b.setTab('review');
+    expect(first.signal.aborted).toBe(true);
+    b.setTools(GRANTED);
     await b.reconcileNow();
-    expect(b.mc.names()).toEqual(['list_review_items', 'open_review_item', 'search_transactions']);
+    expect(b.mc.names()).toContain('open_review_item');
+    expect(b.registered.get('open_review_item')).not.toBe(first);
   });
 });
 
@@ -1083,20 +1122,20 @@ describe('L3: registration is identity-stable', () => {
     expect([...registered.values()].every((c) => !c.signal.aborted)).toBe(true);
   });
 
-  test('a tab tool whose view flaps (tab or handler gone) is NOT unregistered while a call to it is in flight; it is once the call settles', async () => {
+  test("a form's stand-in whose form mounts mid-call (the call opened the tab) is NOT unregistered while the call is in flight; it is once the call settles", async () => {
     const registered = new Map<string, AbortController>();
-    const tool = descriptor('open_transaction', { classification: 'page', surface: { tab: 'transactions' } });
+    const tool = descriptor('fill_transaction_filters', { classification: 'page', exposure: 'declarative', surface: { tab: 'transactions' } });
     let busy = true;
     const run = (view: { activeTab?: string; hasHandler?: (n: string) => boolean }) =>
       registerLiveTools({ tools: [tool], registered, registerTool: async () => {}, makeExecute: () => async () => null, isBusy: () => busy, ...view });
-    await run({ activeTab: 'transactions', hasHandler: () => true });
-    const controller = registered.get('open_transaction')!;
-    const deferred = await run({ activeTab: 'review', hasHandler: () => true }); // tab flapped away mid-call
+    await run({ activeTab: 'llm', hasHandler: () => false });
+    const controller = registered.get('fill_transaction_filters')!;
+    const deferred = await run({ activeTab: 'transactions', hasHandler: () => true }); // the call opened the tab, the form mounted
     expect(controller.signal.aborted).toBe(false);
-    expect(registered.has('open_transaction')).toBe(true);
-    expect(deferred.deferred).toEqual(['open_transaction']);
+    expect(registered.has('fill_transaction_filters')).toBe(true);
+    expect(deferred.deferred).toEqual(['fill_transaction_filters']);
     busy = false;
-    const settled = await run({ activeTab: 'review', hasHandler: () => true });
+    const settled = await run({ activeTab: 'transactions', hasHandler: () => true });
     expect(controller.signal.aborted).toBe(true);
     expect(settled.deferred).toEqual([]);
   });
@@ -1171,16 +1210,16 @@ describe('registerLiveTools: a shrinking live set always unregisters', () => {
   test('a call in flight never keeps a tool the server stopped listing; it only keeps a still-live tool that left the view, until the call settles', async () => {
     const mc = chromeLikeModelContext();
     const registered = new Map<string, AbortController>();
-    const tabTool = d('open_transaction', { classification: 'page', surface: { tab: 'transactions' } });
+    const standIn = d('set_budget', { classification: 'mutating', exposure: 'declarative', surface: { tab: 'goals' } });
     let busy = true;
-    await registerLiveTools({ tools: [d('a'), tabTool], registered, registerTool: mc.registerTool, makeExecute: () => async () => null, hasHandler: () => true, activeTab: 'transactions' });
+    await registerLiveTools({ tools: [d('a'), standIn], registered, registerTool: mc.registerTool, makeExecute: () => async () => null, hasHandler: () => false, activeTab: 'overview' });
     expect(mc.live.size).toBe(2);
-    // The tab changes while both have a call in flight: the still-live tab tool is deferred, nothing else.
-    const flapped = await registerLiveTools({ tools: [d('a'), tabTool], registered, registerTool: mc.registerTool, makeExecute: () => async () => null, hasHandler: () => true, activeTab: 'review', isBusy: () => busy });
-    expect(flapped.deferred).toEqual(['open_transaction']);
-    expect(mc.live.has('open_transaction')).toBe(true);
+    // The call opens Goals and the form mounts while both have a call in flight: the still-live stand-in is deferred, nothing else.
+    const flapped = await registerLiveTools({ tools: [d('a'), standIn], registered, registerTool: mc.registerTool, makeExecute: () => async () => null, hasHandler: () => true, activeTab: 'goals', isBusy: () => busy });
+    expect(flapped.deferred).toEqual(['set_budget']);
+    expect(mc.live.has('set_budget')).toBe(true);
     // The kill switch lands while the calls still run: both go, busy or not.
-    const killed = await registerLiveTools({ tools: [], registered, registerTool: mc.registerTool, makeExecute: () => async () => null, hasHandler: () => true, activeTab: 'review', isBusy: () => busy });
+    const killed = await registerLiveTools({ tools: [], registered, registerTool: mc.registerTool, makeExecute: () => async () => null, hasHandler: () => true, activeTab: 'goals', isBusy: () => busy });
     expect(killed.deferred).toEqual([]);
     expect(mc.live.size).toBe(0);
     busy = false;
@@ -1363,5 +1402,198 @@ describe('login session: resync on re-login, unexpose on logout', () => {
     const gate = readFileSync(new URL('../dashboard/ui/src/components/AuthGate.tsx', import.meta.url), 'utf8');
     expect(gate).toContain("if (session === 'ended') dispatchAuthSession('ended');");
     expect(gate).toContain("if (session === 'started') dispatchAuthSession('started');");
+  });
+});
+
+// ── Auto-open: every granted tool on every tab ───────────────────────────────
+
+/**
+ * A page with tabs: `open` moves the active tab (refusing Settings both ways, like the provider's `navigateTo`) and
+ * then mounts whatever that tab mounts, the way React does after the route changes.
+ */
+function pageWithTabs(start: string, mounts: Record<string, Record<string, (args: any, ctx: any) => Promise<unknown>>>) {
+  const state = { active: start, opened: [] as string[] };
+  const handlers = new Map<string, { tab: string; handler: (args: any, ctx: any) => Promise<unknown>; signal: AbortSignal }>();
+  const listeners = new Set<() => void>();
+  const mountTab = (tab: string) => {
+    for (const [name, entry] of handlers) if (entry.tab !== 'global' && entry.tab !== tab) handlers.delete(name);
+    for (const [name, handler] of Object.entries(mounts[tab] ?? {})) handlers.set(name, { tab, handler, signal: new AbortController().signal });
+    listeners.forEach((fn) => fn());
+  };
+  mountTab(start);
+  const runtime: PageToolRuntime = {
+    activeTab: () => state.active,
+    getHandler: (name) => {
+      const e = handlers.get(name);
+      return e && (e.tab === 'global' || e.tab === state.active) ? e : undefined;
+    },
+  };
+  const autoOpen: AutoOpen = {
+    refusal: (tab) => navigateRefusalResult(state.active, tab),
+    open: async (tab) => {
+      const refusal = navigateRefusalResult(state.active, tab);
+      if (refusal) return refusal;
+      state.active = tab;
+      state.opened.push(tab);
+      // React renders the new tab a tick later.
+      setTimeout(() => mountTab(tab), 5);
+      return undefined;
+    },
+    waitForHandler: (name, signal) =>
+      waitUntil((fn) => { listeners.add(fn); return () => { listeners.delete(fn); }; }, () => runtime.getHandler(name) !== undefined, signal, 300),
+  };
+  return { state, runtime, autoOpen };
+}
+
+describe('executionKind (which granted tools move the screen)', () => {
+  const kindOf = (name: string) => {
+    const def = MCP_TOOL_CATALOG.find((d) => d.name === name)!;
+    return executionKind({ exposure: def.exposure, classification: def.classification });
+  };
+
+  test('server-backed reads (and the batch proposal) run on any tab without navigating', () => {
+    for (const name of ['list_interactions', 'get_interaction', 'get_judge_rubric', 'list_review_items', 'propose_judgments', 'search_transactions']) {
+      expect(kindOf(name), name).toBe('server');
+    }
+  });
+
+  test('page tools open their tab; every declarative form tool is a stand-in off its tab', () => {
+    for (const name of ['open_transaction', 'open_review_item', 'open_interaction', 'open_tab', 'get_page_context']) expect(kindOf(name), name).toBe('page');
+    for (const def of MCP_TOOL_CATALOG.filter((d) => d.exposure === 'declarative')) expect(kindOf(def.name), def.name).toBe('stand-in');
+  });
+});
+
+describe('executePageTool auto-open (a tab tool called from another tab)', () => {
+  const tabTool = { name: 'open_transaction', surface: { tab: 'transactions' } as const, openHint: tabOpenHint('transactions') };
+  const highlight = async (args: any, ctx: any) => ({ id: args.id, highlighted: true, row: ctx.pageData });
+
+  test('authorizes on the server, opens the tab, waits for its handler, and answers exactly what it answers on that tab', async () => {
+    const order: string[] = [];
+    const off = pageWithTabs('llm', { transactions: { open_transaction: highlight } });
+    const serverCall = async () => { order.push(`server@${off.state.active}`); return { type: 'page' as const, pageData: { id: 7 } }; };
+    const offAnswer = await executePageTool({ tool: tabTool, args: { id: 7 }, signal: new AbortController().signal, serverCall, runtime: off.runtime, autoOpen: off.autoOpen });
+    expect(off.state.opened).toEqual(['transactions']);
+    expect(order).toEqual(['server@llm']); // the server decides before the screen moves
+
+    const on = pageWithTabs('transactions', { transactions: { open_transaction: highlight } });
+    const onAnswer = await executePageTool({ tool: tabTool, args: { id: 7 }, signal: new AbortController().signal, serverCall: async () => ({ type: 'page' as const, pageData: { id: 7 } }), runtime: on.runtime, autoOpen: on.autoOpen });
+    expect(on.state.opened).toEqual([]); // already there: no navigation
+    expect(offAnswer).toEqual(onAnswer);
+    expect(offAnswer).toEqual({ id: 7, highlighted: true, row: { id: 7 } });
+  });
+
+  test('from Settings: the existing refusal result, nothing sent to the server, the user stays in Settings', async () => {
+    const page = pageWithTabs('settings', { transactions: { open_transaction: highlight } });
+    let served = 0;
+    const out = await executePageTool({ tool: tabTool, args: { id: 7 }, signal: new AbortController().signal, serverCall: async () => { served++; return { type: 'page' as const }; }, runtime: page.runtime, autoOpen: page.autoOpen });
+    expect(out).toEqual({ error: { code: 'user_in_settings', message: 'The user is in Settings. Ask them to leave it first.' } });
+    expect(served).toBe(0);
+    expect(page.state.active).toBe('settings');
+  });
+
+  test('a server refusal (policy, rate limit, an unknown row) is answered without moving the screen', async () => {
+    const page = pageWithTabs('overview', { transactions: { open_transaction: highlight } });
+    const refusal = { error: { code: 'not_found', message: 'Transaction #9 not found' } };
+    const out = await executePageTool({ tool: tabTool, args: { id: 9 }, signal: new AbortController().signal, serverCall: async () => ({ type: 'value' as const, value: refusal }), runtime: page.runtime, autoOpen: page.autoOpen });
+    expect(out).toEqual(refusal);
+    expect(page.state.opened).toEqual([]);
+  });
+
+  test('a tab that never mounts the handler answers unavailable (a result), never hangs', async () => {
+    const page = pageWithTabs('overview', {});
+    const out = (await executePageTool({ tool: tabTool, args: { id: 7 }, signal: new AbortController().signal, serverCall: async () => ({ type: 'page' as const }), runtime: page.runtime, autoOpen: page.autoOpen })) as { error: { code: string } };
+    expect(out.error.code).toBe('unavailable');
+    expect(page.state.active).toBe('transactions');
+  });
+});
+
+describe('executeFormStandIn (a declarative tool called while its form is not showing)', () => {
+  const setBudget = { name: 'set_budget', surface: { tab: 'goals' } as const };
+
+  /** The form's runner, as useDeclarativeTool registers it: an agent's declarative submit, without the DOM. */
+  function formRunner(classification: 'mutating' | 'page', afterServer?: (args: Record<string, unknown>, server: unknown) => unknown) {
+    return async (args: Record<string, unknown>, ctx: { callServer?: (a: Record<string, unknown>) => Promise<unknown> }) => {
+      let answer: Promise<unknown> = Promise.resolve(undefined);
+      const nativeEvent: SubmitEventLike = { agentInvoked: true, preventDefault: () => {}, respondWith: (p) => { answer = p; } };
+      handleDeclarativeSubmit({
+        nativeEvent,
+        classification,
+        agentTouched: false,
+        toolName: 'x',
+        getArgs: () => args,
+        callServerTool: (_n, a) => ctx.callServer!(a),
+        afterServer,
+      });
+      return answer;
+    };
+  }
+
+  test('a write from Overview opens Goals, then creates the pending operation (the card) and answers its outcome', async () => {
+    const page = pageWithTabs('overview', { goals: { set_budget: formRunner('mutating') } });
+    const pending = { id: 'op-sb', status: 'pending' };
+    const { calls, fetchFn } = fakeServer({
+      'POST /api/mcp/call': jsonResponse({ kind: 'operation', operation: pending }),
+      'GET /api/mcp/operations/op-sb?view=agent': [jsonResponse({ operation: pending }), jsonResponse({ operation: { id: 'op-sb', status: 'rejected' } })],
+    });
+    const out = await executeFormStandIn({
+      tool: setBudget,
+      args: { category_id: 3, monthly_limit: 400 },
+      signal: new AbortController().signal,
+      runtime: page.runtime,
+      autoOpen: page.autoOpen,
+      callServer: (args, signal) => callServerTool(deps(fetchFn), { grantId: call.grantId, tool: 'set_budget', args, transport: 'declarative' }, signal),
+    });
+    expect(page.state.opened).toEqual(['goals']);
+    const post = calls.find((c) => c.method === 'POST' && c.url === '/api/mcp/call')!;
+    expect(post.body).toMatchObject({ tool: 'set_budget', args: { category_id: 3, monthly_limit: 400 }, transport: 'declarative' });
+    expect(out).toMatchObject({ operationId: 'op-sb', outcome: 'rejected' });
+  });
+
+  test('a page form (filters) answers what the form answers on its tab, after the page applied the authorized values', async () => {
+    const applied: unknown[] = [];
+    const runner = formRunner('page', (args, server) => { applied.push(args); return server; });
+    const rows = { rows: [{ id: 42, description: 'NOODLE HOUSE' }] };
+    const page = pageWithTabs('llm', { transactions: { fill_transaction_filters: runner } });
+    const out = await executeFormStandIn({
+      tool: { name: 'fill_transaction_filters', surface: { tab: 'transactions' } },
+      args: { search: 'Noodle' },
+      signal: new AbortController().signal,
+      runtime: page.runtime,
+      autoOpen: page.autoOpen,
+      callServer: async () => rows,
+    });
+    expect(page.state.active).toBe('transactions');
+    expect(out).toEqual(rows);
+    expect(applied).toEqual([{ search: 'Noodle' }]);
+  });
+
+  test('from Settings: the refusal result, no server call, no move', async () => {
+    const page = pageWithTabs('settings', { goals: { set_budget: formRunner('mutating') } });
+    let served = 0;
+    const out = await executeFormStandIn({ tool: setBudget, args: { category_id: 3, monthly_limit: 1 }, signal: new AbortController().signal, runtime: page.runtime, autoOpen: page.autoOpen, callServer: async () => { served++; return {}; } });
+    expect(out).toEqual({ error: { code: 'user_in_settings', message: 'The user is in Settings. Ask them to leave it first.' } });
+    expect(served).toBe(0);
+    expect(page.state.active).toBe('settings');
+  });
+
+  test('a form that is not on its tab (e.g. no interaction open for the judgement form) is a result, not a hang', async () => {
+    const page = pageWithTabs('overview', {});
+    const out = (await executeFormStandIn({ tool: { name: 'propose_judgment', surface: { tab: 'llm' } }, args: {}, signal: new AbortController().signal, runtime: page.runtime, autoOpen: page.autoOpen, callServer: async () => ({}) })) as { error: { code: string } };
+    expect(out.error.code).toBe('form_not_available');
+  });
+});
+
+describe('the page registry tells the forms which stand-ins are registered', () => {
+  test('setStandIns notifies only on a change, and isStandIn follows it', () => {
+    const registry = getPageRegistry({});
+    let notified = 0;
+    registry.subscribe(() => { notified++; });
+    registry.setStandIns(['set_budget']);
+    registry.setStandIns(['set_budget']);
+    expect(notified).toBe(1);
+    expect(registry.isStandIn('set_budget')).toBe(true);
+    registry.setStandIns([]);
+    expect(registry.isStandIn('set_budget')).toBe(false);
+    expect(notified).toBe(2);
   });
 });

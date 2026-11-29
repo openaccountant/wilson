@@ -2,6 +2,7 @@ import type { Database } from '../db/compat-sqlite.js';
 import { MAX_CATEGORY_LENGTH, MAX_DESCRIPTION_LENGTH, MAX_TEXT_FIELD_LENGTH, MAX_FILENAME_LENGTH } from '../db/field-limits.js';
 import { createHash } from 'crypto';
 import { z } from 'zod';
+import { ACCOUNT_SUBTYPES, getAccountTypeForSubtype, type AccountSubtype } from '../tools/net-worth/account-types.js';
 import {
   importStep,
   embeddingStep,
@@ -32,6 +33,7 @@ import {
   insertChatMessage,
   updateTransaction,
   deleteTransaction,
+  getTransactionById,
   insertTransactions,
   checkImported,
   checkExternalId,
@@ -51,6 +53,8 @@ import {
 } from '../db/categorization-review-queries.js';
 import {
   getAccounts,
+  getAccountById,
+  insertAccount,
   getNetWorthSummary,
   getNetWorthTrend,
   getAccountTransactionSummary,
@@ -71,6 +75,8 @@ import {
   getBudgetCountdown,
 } from '../db/daily-queries.js';
 import { checkAlerts, groupedAlertMoney } from '../alerts/engine.js';
+import { findHiddenField, lookupCategory, transactionEditShape } from '../mcp/tool-catalog.js';
+import { sanitizeUntrustedText } from '../mcp/output.js';
 import { getActiveGoals, getAllGoals, getGoalById, getGoalSnapshots, resolveGoalTarget, updateGoalStatus, upsertGoal, type GoalRow, type GoalSnapshotRow } from '../db/goal-queries.js';
 import { getActiveMemories, addMemory, deactivateMemory, type MemoryInsert } from '../db/memory-queries.js';
 import {
@@ -100,6 +106,7 @@ import {
   parseSpendingBreakdownParams,
   parseSpendingSeriesParams,
   isBadRequest,
+  outOfRangeInt,
   type BadRequest,
 } from './spending-params.js';
 import {
@@ -132,8 +139,9 @@ import {
   type BrowserTraceBody,
 } from '../demo/showdown.js';
 import { getSampleBySlug } from '../demo/samples.js';
+import { canWrite, mayUseChatSession, type DashboardUser } from './auth.js';
 import { getPrivacyExhibit, getPrivacyLedger, startPrivacyRun } from '../demo/privacy.js';
-import { HttpError } from './http-errors.js';
+import { HttpError, checkBody, zodMessage } from './http-errors.js';
 import { discoverSkills } from '../skills/registry.js';
 import { csvText, csvCell } from '../utils/spreadsheet-safe.js';
 import { xlsxToBuffer } from '../utils/xlsx-writer.js';
@@ -316,15 +324,71 @@ export function apiTransactions(db: Database, params: URLSearchParams) {
   return getTransactions(db, filters, { rules: DASHBOARD_RULES, page: { limit, offset } });
 }
 
-export async function apiUpdateTransaction(db: Database, id: number, updates: TransactionUpdate) {
-  const success = updateTransaction(db, id, updates);
+/**
+ * The fields `update_transaction` lets an agent change, held to the same rules, plus the three only the dashboard sets:
+ * the entity and account pickers and the verified flag. Anything else is refused, never stored (breaker H1).
+ * `category` may also be null or blank here: the picker's Uncategorized choice (#200). The agent tool cannot clear one.
+ */
+const TransactionPatchBody = z
+  .object({
+    ...transactionEditShape,
+    category: transactionEditShape.category.unwrap().nullable().optional(),
+    entity_id: z.number().int().positive().nullable().optional(),
+    account_id: z.number().int().positive().nullable().optional(),
+    user_verified: z.union([z.literal(0), z.literal(1), z.boolean()]).optional(),
+  })
+  .strict()
+  .refine((b) => Object.values(b).some((v) => v !== undefined), {
+    message: 'give at least one of date, description, amount, category, notes, entity_id, account_id or user_verified',
+  });
+
+/** An account a transaction may be linked to: it exists and is active (the pickers list only active accounts). */
+function linkableAccount(db: Database, id: number) {
+  const account = getAccountById(db, id);
+  return account && account.is_active ? account : undefined;
+}
+
+/** PATCH /api/transactions/:id (admin-only route). 400 on a bad body, 404 for a missing transaction. */
+export async function apiUpdateTransaction(db: Database, id: number, body: unknown): Promise<WriteResult<{ id: number }>> {
+  const parsed = TransactionPatchBody.safeParse(body);
+  if (!parsed.success) return { success: false, error: zodMessage(parsed.error), status: 400 };
+  const hidden = findHiddenField(parsed.data);
+  if (hidden) return { success: false, error: `${hidden} contains invisible or control characters`, status: 400 };
+  if (!getTransactionById(db, id)) return { success: false, error: `transaction #${id} not found`, status: 404 };
+
+  const { user_verified, category: rawCategory, ...fields } = parsed.data;
+  const updates: TransactionUpdate = { ...fields };
+  if (user_verified !== undefined) updates.user_verified = Number(user_verified);
+  const clearCategory = rawCategory === null || (typeof rawCategory === 'string' && rawCategory.trim() === '');
+  if (clearCategory) {
+    // Back to Uncategorized (#200): nobody has verified "no category", so the row re-enters the categorize queue
+    // (category IS NULL, user_verified = 0) and its old confidence goes with the old category.
+    if (updates.user_verified === 1) {
+      return { success: false, error: 'an uncategorized transaction cannot be marked verified', status: 400 };
+    }
+    updates.category = null;
+    updates.category_confidence = null;
+    updates.user_verified = 0;
+  } else if (rawCategory !== undefined) {
+    const category = lookupCategory(db, rawCategory);
+    if (!category) return { success: false, error: `unknown category "${sanitizeUntrustedText(rawCategory, 40)}"`, status: 400 };
+    updates.category = category.name;
+  }
+  if (fields.entity_id != null && !getEntityById(db, fields.entity_id)) {
+    return { success: false, error: `entity #${fields.entity_id} not found`, status: 400 };
+  }
+  if (fields.account_id != null && !linkableAccount(db, fields.account_id)) {
+    return { success: false, error: `account #${fields.account_id} not found`, status: 400 };
+  }
+
+  if (!updateTransaction(db, id, updates)) return { success: false, error: `transaction #${id} not found`, status: 404 };
   // Description is part of the embed text — refresh the stored vector.
   // Fire-and-forget: never fails or delays the edit (embedTransactionIds
   // never throws and logs its own failures).
-  if (success && updates.description !== undefined) {
+  if (updates.description !== undefined) {
     void embedTransactionIds(db, [id]);
   }
-  return { success, id };
+  return { success: true, id };
 }
 
 // ── Categorization review queue ─────────────────────────────────────────────
@@ -368,12 +432,6 @@ export function apiCorrectReview(db: Database, reviewId: number, body: { categor
 
 export type WriteResult<T extends object> = ({ success: true } & T) | { success: false; error: string; status: number };
 
-function zodMessage(error: z.ZodError): string {
-  return error.issues
-    .slice(0, 3)
-    .map((issue) => (issue.path.length > 0 ? `${issue.path.join('.')}: ${issue.message}` : issue.message))
-    .join('; ');
-}
 
 function isRealCalendarDate(s: string): boolean {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
@@ -531,9 +589,9 @@ export async function apiSemanticSearch(
   return { results, indexed, total, model, modelReady };
 }
 
-export function apiDeleteTransaction(db: Database, id: number) {
-  const success = deleteTransaction(db, id);
-  return { success, id };
+export function apiDeleteTransaction(db: Database, id: number): WriteResult<{ id: number }> {
+  if (!deleteTransaction(db, id)) return { success: false, error: `transaction #${id} not found`, status: 404 };
+  return { success: true, id };
 }
 
 // ── Export ───────────────────────────────────────────────────────────────────
@@ -703,6 +761,33 @@ export function apiAccounts(db: Database) {
   return getAccounts(db, { active: true });
 }
 
+export const ACCOUNT_NAME_MAX = 80;
+
+// POST /api/accounts (#199). Same insert as the CLI's `account add` (account-manage.ts): the subtype picks the type.
+const CreateAccountBody = z.object({
+  name: z.string(),
+  accountSubtype: z.enum(ACCOUNT_SUBTYPES as unknown as [AccountSubtype, ...AccountSubtype[]]),
+  institution: z.string().max(ACCOUNT_NAME_MAX).nullable().optional(),
+  accountNumberLast4: z.string().regex(/^\d{4}$/, 'must be exactly 4 digits').nullable().optional(),
+});
+
+export function apiCreateAccount(db: Database, body: Record<string, unknown>) {
+  const fields = checkBody(CreateAccountBody, body);
+  // Control and zero-width characters would make a name that looks blank or spoofs another account.
+  const name = fields.name.replace(/[\p{Cc}\p{Cf}]/gu, '').trim();
+  if (!name) throw new HttpError(400, 'name is required');
+  if (name.length > ACCOUNT_NAME_MAX) throw new HttpError(400, `name must be at most ${ACCOUNT_NAME_MAX} characters`);
+  const institution = fields.institution?.replace(/[\p{Cc}\p{Cf}]/gu, '').trim() || undefined;
+  const id = insertAccount(db, {
+    name,
+    account_type: getAccountTypeForSubtype(fields.accountSubtype),
+    account_subtype: fields.accountSubtype,
+    institution,
+    account_number_last4: fields.accountNumberLast4 ?? undefined,
+  });
+  return { success: true, account: getAccountById(db, id) };
+}
+
 export function apiNetWorth(db: Database) {
   return getNetWorthSummary(db);
 }
@@ -762,18 +847,20 @@ export function apiLogs(db: Database, params: URLSearchParams) {
 
 // ── Chat ────────────────────────────────────────────────────────────────────
 
-export function apiChatHistory(db: Database) {
+/** `user` (auth on) sees only the turns of sessions it may use (auth.ts mayUseChatSession); null sees all. */
+export function apiChatHistory(db: Database, user: Pick<DashboardUser, 'id' | 'role'> | null = null) {
   try {
     const rows = getRecentChatHistory(db, 50);
-    return rows.reverse();
+    return rows.filter((r) => !user || (r.session_id !== null && mayUseChatSession(db, r.session_id, user))).reverse();
   } catch {
     return [];
   }
 }
 
-export function apiChatSessions(db: Database) {
+/** `user` (auth on) lists only its own sessions (plus ownerless ones for an admin); null lists all. */
+export function apiChatSessions(db: Database, user: Pick<DashboardUser, 'id' | 'role'> | null = null) {
   try {
-    return getChatSessions(db, 50);
+    return getChatSessions(db, 50, user ? { ownerUserId: user.id, includeOwnerless: canWrite(user.role) } : undefined);
   } catch {
     return [];
   }
@@ -878,12 +965,14 @@ export interface LocalChatRecordBody {
  * `summary` stays null: the LLM-summary pass is a server-agent behavior.
  *
  * OPERATOR VETO CANDIDATE: this is the only new write path added for hybrid
- * chat (browser-originated history append, same auth posture as POST /api/chat).
+ * chat (browser-originated history append, same auth posture as POST /api/chat:
+ * with auth on, only into a session the caller started).
  */
 export function apiRecordLocalChatMessage(
   db: Database,
   body: LocalChatRecordBody,
-): { success: true; sessionId: string } | { error: string } {
+  user: Pick<DashboardUser, 'id' | 'role'> | null = null,
+): { success: true; sessionId: string } | { error: string; forbidden?: true } {
   const query = typeof body?.query === 'string' ? body.query.trim() : '';
   const answer = typeof body?.answer === 'string' ? body.answer.trim() : '';
   if (!query || !answer) {
@@ -897,9 +986,17 @@ export function apiRecordLocalChatMessage(
     return { error: `answer must be a string of at most ${MAX_LOCAL_ANSWER_CHARS} characters` };
   }
 
+  if (body?.sessionId !== undefined && body.sessionId !== null && typeof body.sessionId !== 'string') {
+    return { error: 'sessionId must be a string' };
+  }
   const supplied = typeof body?.sessionId === 'string' && body.sessionId ? body.sessionId : null;
   const existing = supplied ? getChatSessionById(db, supplied) : null;
-  const sessionId = existing ? existing.id : createChatSession(db);
+  // The answer is the browser's and cannot be verified, so with auth on it lands only in the caller's own
+  // session (auth.ts mayUseChatSession); a new one is the caller's.
+  if (existing && !mayUseChatSession(db, existing.id, user)) {
+    return { error: 'Forbidden', forbidden: true };
+  }
+  const sessionId = existing ? existing.id : createChatSession(db, user?.id ?? null);
   if (!existing) {
     updateSessionTitle(db, sessionId, query.slice(0, 100));
   }
@@ -1210,9 +1307,8 @@ export function apiJudgements(db: Database, params: URLSearchParams) {
   const limit = Math.max(1, Math.min(50, parseInt(params.get('limit') ?? '50', 10) || 50));
   const cursor = parseInt(params.get('cursor') ?? '0', 10);
   // A cursor past 2^53 is no offset this server ever handed out, and SQLite refuses it as OFFSET (a 500 otherwise).
-  if (Number.isFinite(cursor) && !Number.isSafeInteger(cursor)) {
-    return { error: 'cursor is out of range' } as const;
-  }
+  const outOfRange = outOfRangeInt(params, 'cursor');
+  if (outOfRange) return { error: outOfRange.error } as const;
   const offset = Number.isInteger(cursor) && cursor > 0 ? cursor : 0;
   const { rows, total } = listJudgements(db, { status, offset, limit });
   const next = offset + rows.length;
@@ -1263,6 +1359,8 @@ export function apiMemories(db: Database) {
 
 const MEMORY_TYPES: MemoryInsert['memoryType'][] = ['context', 'insight', 'advice'];
 
+const MemoryCategoryBody = z.object({ category: z.string().nullable().optional() });
+
 export function apiAddMemory(db: Database, body: { memoryType?: string; content?: string; category?: string }) {
   if (!body.memoryType || !body.content) {
     throw new HttpError(400, 'memoryType and content required');
@@ -1270,10 +1368,11 @@ export function apiAddMemory(db: Database, body: { memoryType?: string; content?
   if (typeof body.content !== 'string' || !MEMORY_TYPES.includes(body.memoryType as MemoryInsert['memoryType'])) {
     throw new HttpError(400, `memoryType must be one of ${MEMORY_TYPES.join(', ')} and content must be a string`);
   }
+  checkBody(MemoryCategoryBody, body);
   const insert: MemoryInsert = {
     memoryType: body.memoryType as MemoryInsert['memoryType'],
     content: body.content,
-    category: body.category,
+    category: body.category ?? undefined,
   };
   const id = addMemory(db, insert);
   return { success: true, id };
@@ -1297,8 +1396,10 @@ export function apiGetCustomPrompt(db: Database) {
   }
 }
 
+const CustomPromptBody = z.object({ prompt: z.string().nullable().optional() });
+
 export function apiSetCustomPrompt(db: Database, body: { prompt?: string }) {
-  const prompt = body.prompt ?? '';
+  const prompt = checkBody(CustomPromptBody, body).prompt ?? '';
   db.prepare(`
     INSERT INTO dashboard_config (key, value) VALUES ('custom_prompt', @prompt)
     ON CONFLICT(key) DO UPDATE SET value = @prompt
@@ -1316,14 +1417,23 @@ export function apiEntities(db: Database) {
   }
 }
 
+// Entity fields are bound straight into SQLite: a non-string is a 400 here, not a bind-error 500.
+const EntityBody = z.object({
+  name: z.string().optional(),
+  description: z.string().nullable().optional(),
+  color: z.string().optional(),
+});
+
 export function apiCreateEntity(db: Database, body: { name?: string; description?: string; color?: string }) {
-  if (!body.name) throw new HttpError(400, 'name is required');
-  const id = createEntity(db, body as EntityInsert);
+  const fields = checkBody(EntityBody, body);
+  if (!fields.name) throw new HttpError(400, 'name is required');
+  const id = createEntity(db, fields as EntityInsert);
   return { success: true, id };
 }
 
 export function apiUpdateEntity(db: Database, id: number, body: { name?: string; description?: string; color?: string }) {
-  const success = updateEntity(db, id, body);
+  const fields = checkBody(EntityBody, body);
+  const success = updateEntity(db, id, fields as { name?: string; description?: string; color?: string });
   return { success, id };
 }
 
@@ -1384,6 +1494,8 @@ export interface ImportRequestBody {
   filename?: string;
   bank?: string;
   fileHash?: string;
+  /** Optional: link every imported row to this (active) account. Omitted or null: rows stay unlinked unless auto-linked by last4. */
+  accountId?: number | null;
   transactions?: ImportTransactionInput[];
 }
 
@@ -1442,6 +1554,14 @@ export async function apiImport(db: Database, body: ImportRequestBody): Promise<
     if (body.bank.length > IMPORT_MAX_TEXT_FIELD) {
       return failedImport(`bank must be at most ${IMPORT_MAX_TEXT_FIELD} characters`);
     }
+  }
+  let account: ReturnType<typeof getAccountById>;
+  if (body.accountId !== undefined && body.accountId !== null) {
+    if (typeof body.accountId !== 'number' || !Number.isInteger(body.accountId) || body.accountId <= 0) {
+      return failedImport('accountId must be a positive integer');
+    }
+    account = linkableAccount(db, body.accountId);
+    if (!account) return failedImport(`account #${body.accountId} not found`);
   }
   if (!body.transactions) {
     return failedImport('transactions is required');
@@ -1554,6 +1674,7 @@ export async function apiImport(db: Database, body: ImportRequestBody): Promise<
     pending: t.pending ? 1 : 0,
     authorized_date: t.authorized_date,
     account_last4: t.account_last4,
+    account_id: account?.id ?? null,
   }));
   const { count, ids } = insertTransactions(db, txns);
 
@@ -1579,21 +1700,22 @@ export async function apiImport(db: Database, body: ImportRequestBody): Promise<
   });
 
   // 6. Auto-link newly imported transactions to accounts by account_last4
-  //    (mirrors the CLI pipeline)
+  //    (mirrors the CLI pipeline). An explicit account choice already linked every row.
   let autoLinked = 0;
   const last4Values = [...new Set(txns.map((t) => t.account_last4 ?? null).filter(Boolean))] as string[];
-  for (const last4 of last4Values) {
-    const account = db.prepare(
+  for (const last4 of account ? [] : last4Values) {
+    const match = db.prepare(
       'SELECT id FROM accounts WHERE account_number_last4 = @last4 AND is_active = 1'
     ).get({ last4 }) as { id: number } | undefined;
-    if (account) {
-      autoLinked += linkTransactionsToAccount(db, account.id, { accountLast4: last4 });
+    if (match) {
+      autoLinked += linkTransactionsToAccount(db, match.id, { accountLast4: last4 });
     }
   }
 
   // 7. Response (shape mirrors the CLI SingleFileResult)
   let message = `Imported ${count} transactions from ${body.filename} (${dateRangeStart} to ${dateRangeEnd}).`;
   if (skipped > 0) message += ` ${skipped} duplicates skipped.`;
+  if (account) message += ` Assigned to ${sanitizeUntrustedText(account.name, 60)}.`;
   if (autoLinked > 0) message += ` ${autoLinked} transactions auto-linked to accounts.`;
   return {
     status: 'imported',

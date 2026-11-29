@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wilson booth agent</title>
+  <link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+  <header class="top">
+    <ol class="steps" id="steps" aria-label="How it works">
+      <li id="step1"><b>Give it tools</b><span>In Wilson: <em>Agent access</em> (bottom left) → tick tools → <em>Apply</em></span></li>
+      <li id="step2"><b>Ask</b><span>Press 1–5 below, or type a request</span></li>
+      <li id="step3"><b>You decide</b><span>A change stops at a card in Wilson: hold <em>Approve</em>, or <em>Reject</em></span></li>
+    </ol>
+    <div class="target" id="target">Looking for a Wilson tab on localhost…</div>
+    <div class="cloud-banner" id="cloudBanner" hidden></div>
+    <div class="chips-head">What this agent can use <span class="muted" id="chipsNote"></span> <span class="legend"><span class="chip write mini">dashed</span> = needs your approval</span></div>
+    <div class="chips" id="chips" aria-live="polite"></div>
+    <div class="row mode-row">
+      <div class="mode" role="radiogroup" aria-label="Mode">
+        <button type="button" class="mode-btn" data-mode="model" role="radio">Model</button>
+        <button type="button" class="mode-btn" data-mode="scripted" role="radio">Scripted (no model)</button>
+      </div>
+      <span class="model-line" id="modelLine"></span>
+      <button type="button" class="ghost" id="settingsBtn" aria-expanded="false">Settings</button>
+    </div>
+  </header>
+
+  <section class="drawer" id="drawer" hidden>
+    <label>Provider
+      <select id="sProvider">
+        <option value="ollama">Ollama (local, booth default)</option>
+        <option value="anthropic">Anthropic (cloud)</option>
+        <option value="openai">OpenAI (cloud)</option>
+      </select>
+    </label>
+    <label>Base URL <input id="sBaseUrl" type="url" spellcheck="false"></label>
+    <label>Model <input id="sModel" type="text" spellcheck="false"></label>
+    <div class="warn" id="sModelWarn" hidden></div>
+    <label class="check" id="sThinkRow"><input id="sThink" type="checkbox"> Think (Ollama)</label>
+    <label id="sKeyRow" hidden>API key <input id="sKey" type="password" autocomplete="off" spellcheck="false"></label>
+    <div class="muted small" id="sKeyNote" hidden>Stored in this browser profile only (chrome.storage.local). Never exported.</div>
+    <label>Max steps <input id="sMaxSteps" type="number" min="1" max="20" step="1"></label>
+    <div class="row">
+      <button type="button" id="sPermBtn" hidden>Allow access to this provider</button>
+      <button type="button" class="ghost" id="resetResultsBtn">Forget saved results</button>
+    </div>
+  </section>
+
+  <main class="timeline" id="timeline" aria-live="polite">
+    <div class="scripted-banner" id="scriptedBanner" hidden>SCRIPTED (NO MODEL): replaying the test case's steps</div>
+    <div class="empty" id="empty">
+      <p class="empty-big">The agent's work shows up here, step by step.</p>
+      <p>It can only use the tools listed above. It can't click, type or look at the screen. When it wants to change something, Wilson shows a card and the agent waits for you.</p>
+    </div>
+  </main>
+
+  <footer class="bottom">
+    <div class="buttons" id="caseButtons"></div>
+    <form class="ask" id="askForm" autocomplete="off">
+      <input id="askInput" type="text" placeholder="Type a request for Wilson…" aria-label="Request">
+      <button type="submit" class="primary" id="runBtn">Run</button>
+    </form>
+    <div class="row controls">
+      <button type="button" class="danger" id="stopBtn" disabled>Stop</button>
+      <button type="button" id="clearBtn">Clear</button>
+      <button type="button" id="copyBtn">Copy results</button>
+      <span class="muted small" id="status"></span>
+    </div>
+    <p class="footer-line">This agent can only call the tools Wilson granted in this tab. It has no click, type, navigate or screenshot tools.</p>
+  </footer>
+
+  <script type="module" src="sidepanel.js"></script>
+</body>
+</html>

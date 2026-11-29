@@ -1,11 +1,13 @@
-import { useMemo } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useApi } from '@/hooks/useApi';
 import { useAppState } from '@/state';
 import { OfflineUnavailable } from '@/components/OfflineUnavailable';
 import { ChartCard } from '@/charts/ChartCard';
 import { FilteredBadge } from '@/components/FilteredBadge';
 import { chartTokens } from '@/charts/tokens';
-import { buildHeatmapGrid, heatmapSummary, heatmapYearRange, isFilteredHeatmap } from '@/lib/heatmapGrid';
+import { buildHeatmapGrid, heatmapDayTitle, budgetStatus, heatmapSummary, heatmapYearRange, isFilteredHeatmap } from '@/lib/heatmapGrid';
+import { useUrlState } from '@/hooks/useUrlState';
+import { tabHash } from '@/lib/urlState';
 import { dailySpendingPath } from '@/lib/overviewQueries';
 import { formatDate, money } from '@/format';
 import type { CoverageResponse, DailySpendingRow, StreakData } from '@/types';
@@ -49,17 +51,58 @@ export function SpendingHeatmap({ onDayClick }: SpendingHeatmapProps) {
   const { accountId, entityId, category } = useAppState();
   const dailyPath = dailySpendingPath(startDate, endDate, { accountId, entityId, category });
   const { data: dailyData, loading: loadingDaily, offline: offlineDaily } = useApi<DailySpendingRow[]>(dailyPath);
-  const { data: streakData, loading: loadingStreak, offline: offlineStreak } = useApi<StreakData>('/api/streak');
+  const { data: streakData, loading: loadingStreak, offline: offlineStreak, refetch: refetchStreak } = useApi<StreakData>('/api/streak');
   // Coverage is optional: if the endpoint is missing or fails, every day is
   // treated as covered (the pre-coverage behavior).
   const { data: coverage, loading: loadingCoverage } = useApi<CoverageResponse>('/api/coverage');
 
-  const budget = streakData?.dailyBudget ?? 50;
+  // No invented default: a missing or zero total means no budget (#181).
+  // A failed request is "unknown", never "no budget" (NN-09).
+  const status = budgetStatus(streakData);
+  const budgetKnown = status !== 'unknown';
+  const budgetFailed = !streakData && !loadingStreak;
+  const budget = streakData?.dailyBudget ?? 0;
+  const hasBudget = status === 'set';
+  const { state: urlState } = useUrlState();
   const grid = useMemo(() => {
     const spending = new Map<string, number>();
     for (const row of dailyData ?? []) spending.set(row.date, row.spending);
     return buildHeatmapGrid({ startDate, endDate, spending, dailyBudget: budget, coverage });
   }, [dailyData, budget, coverage, startDate, endDate]);
+
+  // Newest weeks are on the right: open scrolled to the end (before paint, so nothing visibly jumps) and show a
+  // left-edge fade while older weeks are hidden. A no-op when the grid fits.
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [scrolledAway, setScrolledAway] = useState(false);
+  // Stays on the newest week until the person scrolls back themselves, so a later resize (a desktop window narrowed
+  // to phone width, a rotated phone) keeps today in view instead of the oldest, often empty, months.
+  const pinnedToEnd = useRef(true);
+  const syncFade = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    setScrolledAway(el.scrollLeft > 0);
+    pinnedToEnd.current = el.scrollLeft + el.clientWidth >= el.scrollWidth - 1;
+  }, []);
+  const scrollToNewest = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollLeft = el.scrollWidth - el.clientWidth;
+    syncFade();
+  }, [syncFade]);
+  const loadingAny = loadingDaily || loadingStreak || loadingCoverage;
+  useLayoutEffect(() => {
+    pinnedToEnd.current = true;
+    scrollToNewest();
+  }, [grid, loadingAny, scrollToNewest]);
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (pinnedToEnd.current) scrollToNewest();
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [scrollToNewest, loadingAny]);
 
   if ((offlineDaily && !dailyData) || (offlineStreak && !streakData)) {
     // Mirror unavailable or never seeded — say so rather than an all-zero grid.
@@ -68,8 +111,8 @@ export function SpendingHeatmap({ onDayClick }: SpendingHeatmapProps) {
 
   const { weeks, months, maxAmount } = grid;
   const filtered = isFilteredHeatmap({ accountId, entityId, category });
-  const summary = heatmapSummary(grid, money(budget), filtered);
-  const cellColor = (amount: number) => (filtered ? getRelativeColor(amount, maxAmount) : getColor(amount, budget));
+  const summary = heatmapSummary(grid, money(budget), filtered, hasBudget, budgetKnown);
+  const cellColor = (amount: number) => (filtered || !hasBudget ? getRelativeColor(amount, maxAmount) : getColor(amount, budget));
   const svgWidth = LABEL_WIDTH + weeks.length * TOTAL;
   const svgHeight = HEADER_HEIGHT + 7 * TOTAL;
   const t = chartTokens();
@@ -80,7 +123,7 @@ export function SpendingHeatmap({ onDayClick }: SpendingHeatmapProps) {
     .filter((d) => d.covered && !d.future && d.amount > 0)
     .reverse()
     .map((d) =>
-      filtered ? [formatDate(d.date), money(d.amount)] : [formatDate(d.date), money(d.amount), d.amount <= budget ? 'Under' : 'Over'],
+      filtered || !hasBudget ? [formatDate(d.date), money(d.amount)] : [formatDate(d.date), money(d.amount), d.amount <= budget ? 'Under' : 'Over'],
     );
 
   return (
@@ -89,9 +132,36 @@ export function SpendingHeatmap({ onDayClick }: SpendingHeatmapProps) {
       loading={loadingDaily || loadingStreak || loadingCoverage}
       hasData={dailyData !== null}
       height={140}
+      // Stacked on a phone the loaded card is taller (wrapped takeaway + legend); CSS keeps it reactive to resize/rotation.
+      heightClass="h-[180px] md:h-[161px]"
       takeaway={summary.takeaway}
+      // While loading, an invisible stand-in holds the tally's and Table toggle's width so the title row wraps (or not) exactly as it will
+      // once loaded; otherwise the row grows a line on a phone and shoves the takeaway and chart down.
       headerRight={
-        summary.tally || category ? (
+        dailyData === null && (loadingDaily || loadingStreak || loadingCoverage) ? (
+          <>
+            <span aria-hidden="true" className="invisible text-xs tabular-nums">
+              Under budget 00 of 000 days
+            </span>
+            {/* …and the width of the 'Table' toggle that appears with the data. */}
+            <span aria-hidden="true" className="invisible inline-block w-[52px] h-6" />
+          </>
+        ) : summary.needsBudget ? (
+          <>
+            <FilteredBadge category={category} />
+            <a href={tabHash(urlState, 'goals')} className="text-xs text-green hover:underline">
+              Set a budget to track this
+            </a>
+          </>
+        ) : budgetFailed ? (
+          <>
+            <FilteredBadge category={category} />
+            <span className="text-xs text-text-muted">Couldn't load your budget</span>
+            <button type="button" onClick={refetchStreak} className="text-xs text-green hover:underline min-h-6 min-w-6 px-1">
+              Retry
+            </button>
+          </>
+        ) : summary.tally || category ? (
           <>
             <FilteredBadge category={category} />
             {summary.tally && (
@@ -104,7 +174,7 @@ export function SpendingHeatmap({ onDayClick }: SpendingHeatmapProps) {
         ) : undefined
       }
       table={{
-        columns: filtered
+        columns: filtered || !hasBudget
           ? [{ label: 'Date' }, { label: 'Spent', numeric: true }]
           : [{ label: 'Date' }, { label: 'Spent', numeric: true }, { label: 'Budget', numeric: true }],
         rows: tableRows,
@@ -119,12 +189,13 @@ export function SpendingHeatmap({ onDayClick }: SpendingHeatmapProps) {
                 background: `repeating-linear-gradient(45deg, ${t.chartNeutral} 0 1.5px, ${t.chartUncovered} 1.5px 4px)`,
               }}
             />
-            No imported statements — not counted
+            Striped: days with no imported statement (not counted)
           </p>
         ) : null
       }
     >
-      <div className="overflow-x-auto">
+      <div className="relative">
+      <div ref={scrollRef} onScroll={syncFade} className="overflow-x-auto">
         <svg width={svgWidth} height={svgHeight} className="block">
           <defs>
             <pattern id={HATCH_ID} width={4} height={4} patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
@@ -176,16 +247,20 @@ export function SpendingHeatmap({ onDayClick }: SpendingHeatmapProps) {
                 onClick={() => onDayClick?.(day.date)}
               >
                 <title>
-                  {day.future
-                    ? day.date
-                    : day.covered
-                      ? `${day.date}: ${money(day.amount)}`
-                      : `${day.date}: no imported data`}
+                  {heatmapDayTitle(day, money, formatDate)}
                 </title>
               </rect>
             )),
           )}
         </svg>
+      </div>
+      {scrolledAway && (
+        <div
+          aria-hidden="true"
+          data-testid="heatmap-left-fade"
+          className="pointer-events-none absolute inset-y-0 left-0 w-8 bg-gradient-to-r from-surface-raised to-transparent"
+        />
+      )}
       </div>
     </ChartCard>
   );

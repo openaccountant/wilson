@@ -64,6 +64,8 @@ export interface TransactionInsert {
   pending?: number;
   authorized_date?: string;
   account_name?: string;
+  /** Link to an accounts row (the dashboard importer's optional account choice). */
+  account_id?: number | null;
 }
 
 export interface TransactionRow {
@@ -130,10 +132,10 @@ export function insertTransactions(
   const stmt = db.prepare(`
     INSERT INTO transactions (date, description, amount, category, category_confidence,
       source_file, bank, account_last4, is_recurring, tags, notes,
-      merchant_name, category_detailed, external_id, payment_channel, pending, authorized_date, account_name)
+      merchant_name, category_detailed, external_id, payment_channel, pending, authorized_date, account_name, account_id)
     VALUES (@date, @description, @amount, @category, @category_confidence,
       @source_file, @bank, @account_last4, @is_recurring, @tags, @notes,
-      @merchant_name, @category_detailed, @external_id, @payment_channel, @pending, @authorized_date, @account_name)
+      @merchant_name, @category_detailed, @external_id, @payment_channel, @pending, @authorized_date, @account_name, @account_id)
   `);
 
   const insertMany = db.transaction((items: TransactionInsert[]) => {
@@ -158,6 +160,7 @@ export function insertTransactions(
         pending: txn.pending ?? 0,
         authorized_date: txn.authorized_date ?? null,
         account_name: txn.account_name ?? null,
+        account_id: txn.account_id ?? null,
       });
       ids.push((result as { lastInsertRowid: number }).lastInsertRowid);
     }
@@ -713,10 +716,21 @@ export interface ChatSessionRow {
   title: string | null;
 }
 
-export function createChatSession(db: Database): string {
-  const id = crypto.randomUUID();
+/**
+ * Session ids are minted only here. A session started by a dashboard user with auth on carries its owner in the id
+ * (`<uuid>.u<userId>`), so ownership needs no schema change (migration v34 is reserved); one started with auth off
+ * or by the CLI is a bare uuid and has no owner. Read the owner with chatSessionOwnerId, never by parsing elsewhere.
+ */
+export function createChatSession(db: Database, ownerUserId: number | null = null): string {
+  const id = ownerUserId === null ? crypto.randomUUID() : `${crypto.randomUUID()}.u${ownerUserId}`;
   db.prepare(`INSERT INTO chat_sessions (id) VALUES (@id)`).run({ id });
   return id;
+}
+
+/** The dashboard user who started a session (see createChatSession), or null for an ownerless one. */
+export function chatSessionOwnerId(sessionId: string): number | null {
+  const m = /\.u(\d+)$/.exec(sessionId);
+  return m ? Number(m[1]) : null;
 }
 
 export function updateSessionTitle(db: Database, sessionId: string, title: string): void {
@@ -727,10 +741,23 @@ export function getChatSessionById(db: Database, id: string): ChatSessionRow | n
   return db.prepare(`SELECT * FROM chat_sessions WHERE id = @id`).get({ id }) as ChatSessionRow | null;
 }
 
-export function getChatSessions(db: Database, limit: number = 50): ChatSessionRow[] {
+/**
+ * Newest sessions first. With `scope`, only those a dashboard user may use: the ones it started, plus ownerless
+ * ones when `includeOwnerless` (an admin). Same id convention as createChatSession / chatSessionOwnerId.
+ */
+export function getChatSessions(
+  db: Database, limit: number = 50, scope?: { ownerUserId: number; includeOwnerless: boolean },
+): ChatSessionRow[] {
+  if (!scope) {
+    return db.prepare(`
+      SELECT * FROM chat_sessions ORDER BY started_at DESC LIMIT @limit
+    `).all({ limit }) as ChatSessionRow[];
+  }
   return db.prepare(`
-    SELECT * FROM chat_sessions ORDER BY started_at DESC LIMIT @limit
-  `).all({ limit }) as ChatSessionRow[];
+    SELECT * FROM chat_sessions
+    WHERE id GLOB @owned OR (@includeOwnerless = 1 AND id NOT GLOB '*.u[0-9]*')
+    ORDER BY started_at DESC LIMIT @limit
+  `).all({ limit, owned: `*.u${scope.ownerUserId}`, includeOwnerless: scope.includeOwnerless ? 1 : 0 }) as ChatSessionRow[];
 }
 
 export function getChatHistoryBySession(db: Database, sessionId: string): ChatHistoryRow[] {
@@ -779,9 +806,14 @@ export interface TransactionUpdate {
   date?: string;
   description?: string;
   amount?: number;
-  category?: string;
+  /** null clears it (Uncategorized). */
+  category?: string | null;
+  /** Cleared (null) together with the category. */
+  category_confidence?: number | null;
   notes?: string;
   entity_id?: number | null;
+  /** The dashboard's Account picker; null unlinks. */
+  account_id?: number | null;
   /** SQLite 0/1: user has personally verified the category. */
   user_verified?: number;
 }
@@ -811,8 +843,10 @@ export function updateTransaction(
   if (updates.description !== undefined) { sets.push('description = @description'); params.description = updates.description; }
   if (updates.amount !== undefined) { sets.push('amount = @amount'); params.amount = updates.amount; }
   if (updates.category !== undefined) { sets.push('category = @category'); params.category = updates.category; }
+  if (updates.category_confidence !== undefined) { sets.push('category_confidence = @category_confidence'); params.category_confidence = updates.category_confidence; }
   if (updates.notes !== undefined) { sets.push('notes = @notes'); params.notes = updates.notes; }
   if (updates.entity_id !== undefined) { sets.push('entity_id = @entity_id'); params.entity_id = updates.entity_id; }
+  if (updates.account_id !== undefined) { sets.push('account_id = @account_id'); params.account_id = updates.account_id; }
   if (updates.user_verified !== undefined) { sets.push('user_verified = @user_verified'); params.user_verified = updates.user_verified; }
 
   if (sets.length === 0) return false;

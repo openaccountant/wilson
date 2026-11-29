@@ -2,6 +2,8 @@ import type { Database } from '../db/compat-sqlite.js';
 import { grantLocalAccess, type RequestScope } from '../mcp/engine.js';
 import { createUser } from '../dashboard/auth.js';
 import { mintClientToken } from '../mcp/client-tokens.js';
+import { createGrants } from '../mcp/store.js';
+import { getToolDef, schemaDigest } from '../mcp/tool-catalog.js';
 
 /** A fresh browser-tab scope. Each call gets its own random session generation (UUID v4). */
 export function testScope(overrides: Partial<RequestScope> = {}): RequestScope {
@@ -52,17 +54,31 @@ export function bfetch(url: string, init: RequestInit = {}): Promise<Response> {
   return fetch(url, { ...init, headers });
 }
 
-/** Mint a `/mcp` client token directly (the route path is covered in mcp-client-tokens.test.ts). Throws if refused. */
+/**
+ * Mint a `/mcp` client token directly (the route path is covered in mcp-client-tokens.test.ts), then grant `tools`
+ * in Agent access for the token's owner, the way a person now gives an outside client its tools: a token has no
+ * tools of its own and uses the profile's grants. A tool a tab cannot use (`get_operation_result`) is granted as a
+ * row directly. Throws if the mint or a grant is refused.
+ */
 export function mintTestToken(
   db: Database,
   tools: string[],
   opts: { userId?: number | null; role?: 'admin' | 'viewer'; authEnabled?: boolean; name?: string; expiresInDays?: number; profile?: string } = {}
 ): { token: string; id: string } {
-  const result = mintClientToken(
-    db,
-    { userId: opts.userId ?? null, role: opts.role ?? 'admin', profile: opts.profile ?? 'test', authEnabled: opts.authEnabled ?? false },
-    { name: opts.name ?? 'test client', tools, expiresInDays: opts.expiresInDays }
-  );
+  const owner = { userId: opts.userId ?? null, role: opts.role ?? 'admin', profile: opts.profile ?? 'test', authEnabled: opts.authEnabled ?? false } as const;
+  const result = mintClientToken(db, owner, { name: opts.name ?? 'test client', expiresInDays: opts.expiresInDays });
   if (!result.ok) throw new Error(`mint refused: ${result.error}`);
+  grantProfileTools(db, { userId: owner.userId, role: owner.role, profile: owner.profile }, tools);
   return { token: result.token, id: result.meta.id };
+}
+
+/** Grant `tools` to a user's profile-wide list (as Agent access does), including tools only a client token can use. */
+export function grantProfileTools(db: Database, owner: { userId: number | null; role: 'admin' | 'viewer'; profile?: string }, tools: string[]): void {
+  const tabTools = tools.filter((t) => getToolDef(t)?.transports.includes('webmcp') ?? true);
+  const httpOnly = tools.filter((t) => !tabTools.includes(t));
+  const scope = testScope({ userId: owner.userId, role: owner.role, profile: owner.profile ?? 'test' });
+  if (tabTools.length > 0) grantTools(db, scope, tabTools);
+  if (httpOnly.length > 0) {
+    createGrants(db, { ...scope, tools: httpOnly.map((name) => ({ name, schemaDigest: schemaDigest(name) })) });
+  }
 }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type FormHTMLAttributes, type SyntheticEvent } from 'react';
-import { getPageRegistry, type LiveToolInfo } from '@webmcp-registry';
+import { getPageRegistry, type LiveToolInfo, type PageToolHandler } from '@webmcp-registry';
 import {
   DECLARATIVE_FORMS,
   declarativeAttrs,
@@ -45,6 +45,14 @@ import {
  * Whenever the agent-touched flag drops (cancel, reset, a completed submit, the tool no longer live) the form is
  * also told to clear the values the agent filled (`onAgentCleared`), so a later plain click cannot send them down
  * the human path with no card.
+ *
+ * Off its tab the tool is still registered, as the bridge's imperative STAND-IN (same name, description and schema):
+ * called, it opens this tab and runs the form's stand-in runner, registered here while the form is mounted, granted and
+ * `ready`. The runner submits exactly like an agent's declarative submit (`handleDeclarativeSubmit` with `agentInvoked`):
+ * one server call (grant, policy, card, audit), the page applies the values only once the server authorized them
+ * (`afterServer`), and the agent gets the same answer. While the stand-in is registered (`registry.isStandIn`) the form
+ * carries no tool attributes; the bridge drops the stand-in once the runner is here (and no call of it is running), and
+ * only then does the form advertise itself, so one name is never registered twice.
  */
 
 export interface UseDeclarativeToolOptions {
@@ -88,6 +96,11 @@ export interface UseDeclarativeToolOptions {
    * Chrome derives is always the complete one (a select with only its empty option would be unusable by an agent).
    */
   ready?: boolean;
+  /**
+   * A stand-in call's arguments, checked before anything runs: a refusal result for arguments this form could not have
+   * been filled with (e.g. another interaction than the one it shows), or undefined.
+   */
+  checkStandInArgs?: (args: Record<string, unknown>) => { error: { code: string; message: string } } | undefined;
 }
 
 export interface DeclarativeFormBinding {
@@ -172,11 +185,10 @@ export function useDeclarativeTool(options: UseDeclarativeToolOptions): Declarat
   const ready = options.ready ?? true;
 
   // The registry's own info object: identity-stable until the bridge publishes a real change to this tool.
-  const registryInfo: LiveToolInfo | undefined = useSyncExternalStore(
-    useCallback((onChange) => registry.subscribe(onChange), [registry]),
-    () => registry.toolInfo(tool),
-    () => undefined
-  );
+  const subscribe = useCallback((onChange: () => void) => registry.subscribe(onChange), [registry]);
+  const registryInfo: LiveToolInfo | undefined = useSyncExternalStore(subscribe, () => registry.toolInfo(tool), () => undefined);
+  // The bridge's imperative stand-in for this tool is registered: the form must not advertise the same name too.
+  const standIn = useSyncExternalStore(subscribe, () => registry.isStandIn(tool), () => false);
 
   const [agentTouched, setAgentTouched] = useState(false);
   const [submitting, setSubmitting] = useState(0);
@@ -191,8 +203,11 @@ export function useDeclarativeTool(options: UseDeclarativeToolOptions): Declarat
   const shownRef = useRef<LiveToolInfo | undefined>(undefined);
   const info = resolveShownInfo(shownRef.current, registryInfo, busy);
   shownRef.current = info;
-  const live = info !== undefined && ready;
+  const live = info !== undefined && ready && !standIn;
   const exposedInfo = live ? info : undefined;
+  // Granted and ready, whether or not the form advertises itself yet: when the stand-in runner may be registered.
+  const runnerInfo = info !== undefined && ready ? info : undefined;
+  const runnerTab = runnerInfo?.surface !== undefined && runnerInfo.surface !== 'global' ? runnerInfo.surface.tab : undefined;
 
   // Derived state: the key moves on live -> not live, in the same render that learns it.
   const [keyState, setKeyState] = useState<FormKeyState>(() => nextFormKey(undefined, live));
@@ -388,6 +403,67 @@ export function useDeclarativeTool(options: UseDeclarativeToolOptions): Declarat
     },
     [touch]
   );
+
+  // The stand-in runner: what the bridge's stand-in calls once it opened this tab. An agent's declarative submit, without
+  // the DOM: the agent's arguments go straight to the server (nothing is shown or applied before the server authorizes
+  // them, so there is nothing to hold or restore), then `afterServer` applies them and the agent gets the same answer.
+  const runStandIn = useCallback<PageToolHandler>(
+    async (args, ctx) => {
+      const callServer = ctx.callServer;
+      if (!callServer) return { error: { code: 'unavailable', message: `${tool} is not available right now.` } };
+      const refused = optionsRef.current.checkStandInArgs?.(args);
+      if (refused) return refused;
+      const fills = new Map<string, string>();
+      for (const [key, value] of Object.entries(args)) if (value !== undefined && value !== null) fills.set(key, String(value));
+      let answer: Promise<unknown> = Promise.resolve(undefined);
+      const nativeEvent: SubmitEventLike = {
+        agentInvoked: true,
+        preventDefault: () => {},
+        respondWith: (p: Promise<unknown>) => {
+          answer = p;
+        },
+      };
+      setBlockedMessage(null);
+      setOutcome(null);
+      setSubmitting((n) => n + 1);
+      const humanBusy = optionsRef.current.humanBusy?.() === true;
+      // Show what the agent asked for, as Chrome's fill would (a form that mirrors fills, e.g. the judgement form).
+      const showsFills = !humanBusy && optionsRef.current.onAgentFill !== undefined;
+      if (showsFills) optionsRef.current.onAgentFill?.(fills);
+      const result = handleDeclarativeSubmit({
+        nativeEvent,
+        formEl: undefined,
+        classification: form.classification,
+        agentTouched: false,
+        toolName: tool,
+        humanBusy,
+        getArgs: () => args,
+        callServerTool: (_name, params) => callServer(params),
+        afterServer: optionsRef.current.afterServer,
+        onHumanSubmit: undefined,
+        onOutcome: setOutcome,
+        onBlocked: setBlockedMessage,
+      });
+      void result.settled.then(() => {
+        setSubmitting((n) => Math.max(0, n - 1));
+        if (showsFills) optionsRef.current.onAgentCleared?.();
+        if (result.route === 'operation' || result.route === 'call') optionsRef.current.onSettled?.();
+      });
+      return answer;
+    },
+    [form.classification, tool]
+  );
+  const runStandInRef = useRef(runStandIn);
+  runStandInRef.current = runStandIn;
+
+  // Registered while the form is mounted, granted and ready, under the tool's own tab: the bridge sees it as "the form
+  // shows" (its stand-in gives way) and a stand-in call that opened this tab finds it.
+  useEffect(() => {
+    if (runnerTab === undefined) return;
+    const controller = new AbortController();
+    registry.registerHandler(tool, runnerTab, (args, ctx) => runStandInRef.current(args, ctx), controller.signal);
+    return () => controller.abort();
+  }, [registry, tool, runnerTab]);
 
   const onReset = useCallback(() => touch({ type: 'reset' }), [touch]);
   const markAgentTouched = useCallback(() => touch({ type: 'prefilled' }), [touch]);

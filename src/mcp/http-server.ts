@@ -11,13 +11,19 @@
  * NOT accepted. A request with a missing or invalid token is a 401 and never
  * reaches the MCP SDK.
  *
+ * A token has no tools of its own: it may use whatever its owner has granted
+ * in Agent access right now, the same profile-wide list every browser tab uses.
+ *
  * A fresh McpServer + transport pair is built per HTTP request (stateless
  * mode). That's deliberate, not just simple: the caller's token is resolved to
- * its grants *before* any tool is registered, so `tools/list` genuinely lists
- * only what the token may call right now (granted, offered on this transport,
- * current schema, and allowed for the owner's live role and the auth state) —
- * the tool surface itself reflects the grant, rather than every tool existing
- * but erroring out when called.
+ * the live grants *before* any tool is registered, so `tools/list` genuinely
+ * lists only what the token may call right now (granted, offered on this
+ * transport, current schema, and allowed for the owner's live role and the auth
+ * state) — the tool surface itself reflects the grants, rather than every tool
+ * existing but erroring out when called. A grant made or revoked in Agent access
+ * shows on the client's next request. Stateless mode keeps no stream open, so
+ * no `notifications/tools/list_changed` is pushed: a client sees the change the
+ * next time it lists tools (mcp-remote and most clients list on connect).
  */
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
@@ -57,7 +63,7 @@ function toolTextResult(data: unknown) {
 
 /**
  * The tools `tools/list` shows for a token, in catalog order. A tool is listed
- * only when the token holds a grant for it with the CURRENT schema digest, it is
+ * only when the owner holds a grant for it with the CURRENT schema digest, it is
  * offered on `http-mcp`, and the live state still allows calling it: write tools
  * are hidden while dashboard auth is off, and admin-only tools when the owner
  * is no longer an admin. `callTool` enforces each of these again.

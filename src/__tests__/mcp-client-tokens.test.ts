@@ -1,15 +1,16 @@
+// @invariant NN-04
 import { describe, expect, test, afterEach } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { createTestDb, seedTestData } from './helpers.js';
-import { bfetch, count, firstTxnId, makeUser, mintTestToken } from './mcp-helpers.js';
+import { bfetch, count, firstTxnId, grantProfileTools, grantTools, makeUser, mintTestToken, testScope } from './mcp-helpers.js';
 import { startDashboardServer, stopDashboardServer } from '../dashboard/server.js';
 import { setInitialProfile, closeAll } from '../dashboard/db-manager.js';
 import { disableAuth, enableAuth, verifyLogin } from '../dashboard/auth.js';
-import { callTool, approveWebMcpOperation } from '../mcp/engine.js';
+import { callTool, approveWebMcpOperation, exposedTools, grantLocalAccess, revokeAllForProfile } from '../mcp/engine.js';
 import {
-  checkTokenTools,
+  clientUsableGrants,
   listClientTokens,
   mintClientToken,
   resolveClientToken,
@@ -24,8 +25,12 @@ import type { Database } from '../db/compat-sqlite.js';
 /**
  * Dedicated `/mcp` client tokens (threat model T06, T07): shown once, stored as
  * sha256, revocable and rotatable, scoped from live state on every request, and
- * never able to carry a write tool while dashboard auth is off.
+ * never offered a write tool while dashboard auth is off. A token carries no tools
+ * of its own: it uses the profile's grants (its owner's, with auth on), the same
+ * list every browser tab uses.
  */
+
+const NO_AUTH_ADMIN = { userId: null, role: 'admin' as const };
 
 let db: Database;
 const servers: Awaited<ReturnType<typeof startDashboardServer>>['server'][] = [];
@@ -89,13 +94,13 @@ describe('mint', () => {
     expect(new Date(row.expires_at).getTime() - Date.now()).toBeGreaterThan(7 * 86_400_000 - 60_000);
     expect(new Date(row.expires_at).getTime() - Date.now()).toBeLessThan(7 * 86_400_000 + 60_000);
 
-    // The token's tools are grants bound to 'tok:<id>' and the fixed client origin.
-    const grants = sdb.prepare('SELECT * FROM mcp_grants').all() as any[];
-    expect(grants.map((g) => g.tool_name)).toEqual(['search_transactions']);
-    expect(grants[0].session_generation).toBe(`tok:${row.id}`);
-    expect(grants[0].origin).toBe('http-mcp-client');
+    // A token has no tools of its own: the `tools` it was sent are ignored and no grant row is written for it.
+    expect(count(sdb, 'mcp_grants')).toBe(0);
     expect(minted.body.meta.id).toBe(row.id);
-    expect(minted.body.meta.tools).toEqual(['search_transactions']);
+    expect(minted.body.meta.tools).toEqual([]);
+    // What Agent access grants, it can use.
+    grantProfileTools(sdb, NO_AUTH_ADMIN, ['search_transactions']);
+    expect(listClientTokens(sdb, { ...NO_AUTH_ADMIN, authEnabled: false }, 'test')[0].tools).toEqual(['search_transactions']);
   });
 
   test('defaults to a 30 day expiry; an expiry outside 1/7/30/90 is a 400', async () => {
@@ -111,7 +116,9 @@ describe('mint', () => {
 
   test('GET never returns the plaintext or the hash', async () => {
     const { base } = await start();
-    const minted = await mintViaRoute(base, { name: 'a', tools: ['search_transactions', 'get_cash_forecast'] });
+    const minted = await mintViaRoute(base, { name: 'a' });
+    expect(minted.status).toBe(200);
+    grantProfileTools(db, NO_AUTH_ADMIN, ['search_transactions', 'get_cash_forecast']);
     const res = await bfetch(base + '/api/mcp/client-tokens');
     const text = await res.text();
     expect(text).not.toContain(minted.body.token);
@@ -123,46 +130,57 @@ describe('mint', () => {
     expect(list[0].tools).toEqual(['get_cash_forecast', 'search_transactions']);
   });
 
-  test('mint with categorize_transaction while auth is disabled → 400', async () => {
+  test('with auth off a granted write tool is not offered to a client; the mint ignores the tools it was sent', async () => {
     const { base, db: sdb } = await start();
     const res = await mintViaRoute(base, { name: 'writer', tools: ['categorize_transaction'] });
-    expect(res.status).toBe(400);
-    expect(res.body.error.message).toContain('Enable dashboard auth');
-    expect(count(sdb, 'mcp_client_tokens')).toBe(0);
+    expect(res.status).toBe(200);
     expect(count(sdb, 'mcp_grants')).toBe(0);
+    grantProfileTools(sdb, NO_AUTH_ADMIN, ['categorize_transaction', 'search_transactions']);
+    expect(listClientTokens(sdb, { ...NO_AUTH_ADMIN, authEnabled: false }, 'test')[0].tools).toEqual(['search_transactions']);
+    const client = await connect(base, res.body.token);
+    expect((await client.listTools()).tools.map((t) => t.name)).toEqual(['search_transactions']);
+    await client.close();
   });
 
-  test('the mint rules in one place: unknown tool, tab-only tool, write tool without auth, viewer and write tool', () => {
-    const tabOnly = { name: 'tab_probe', classification: 'read', transports: ['webmcp'], minRole: 'viewer' } as any;
-    const lookup = (name: string) => (name === 'tab_probe' ? tabOnly : getToolDef(name));
-    const owner = { role: 'admin' as const, authEnabled: true };
-
-    expect(checkTokenTools(['search_transactions'], owner, lookup)).toBeNull();
-    expect(checkTokenTools(['nope'], owner, lookup)).toMatchObject({ status: 400, code: 'unknown_tool' });
-    const tab = checkTokenTools(['tab_probe'], owner, lookup)!;
-    expect(tab).toMatchObject({ status: 400, code: 'invalid_args' });
-    expect(tab.error).toContain('tab_probe');
-    expect(tab.error).toContain('only works inside the dashboard tab');
-    expect(checkTokenTools(['update_transaction'], { role: 'admin', authEnabled: false }, lookup)).toMatchObject({ status: 400 });
-    expect(checkTokenTools(['update_transaction'], { role: 'viewer', authEnabled: true }, lookup)).toMatchObject({ status: 403, code: 'role_forbidden' });
-    expect(checkTokenTools(['update_transaction'], owner, lookup)).toBeNull();
+  test('a client is offered only tools that run over /mcp: a tab-only grant never reaches it', () => {
+    const sdb = createTestDb();
+    seedTestData(sdb);
+    // A page tool and a declarative form are granted in Agent access (they are the tab's), next to a read.
+    grantProfileTools(sdb, NO_AUTH_ADMIN, ['search_transactions', 'open_tab', 'fill_transaction_filters']);
+    expect(exposedTools(sdb, testScope()).map((t) => t.name).sort()).toEqual(['fill_transaction_filters', 'open_tab', 'search_transactions']);
+    expect(clientUsableGrants(sdb, NO_AUTH_ADMIN, 'test').map((g) => g.tool_name)).toEqual(['search_transactions']);
+    expect(exposedTools(sdb, testScope(), 'http-mcp').map((t) => t.name)).toEqual(['search_transactions']);
   });
 
-  test('a viewer cannot mint a write tool, an admin with auth on can', async () => {
+  test('a viewer cannot grant a write tool, so a viewer\'s token never gets one; an admin with auth on can', async () => {
     const { base, db: sdb } = await start();
     const admin = await makeUser(sdb, 'admin1', 'admin');
-    await makeUser(sdb, 'viewer1', 'viewer');
+    const viewer = await makeUser(sdb, 'viewer1', 'viewer');
     enableAuth(sdb);
     const viewerToken = (await verifyLogin(sdb, 'viewer1', 'password123'))!.token;
     const adminToken = (await verifyLogin(sdb, 'admin1', 'password123'))!.token;
 
-    const refused = await mintViaRoute(base, { name: 'v', tools: ['categorize_transaction'] }, { Authorization: `Bearer ${viewerToken}` });
+    const refused = await bfetch(base + '/api/mcp/grants', {
+      method: 'POST',
+      headers: { ...JSON_HEADERS, Authorization: `Bearer ${viewerToken}`, 'X-Wilson-Agent-Session': crypto.randomUUID() },
+      body: JSON.stringify({ tools: ['categorize_transaction'] }),
+    });
     expect(refused.status).toBe(403);
-    const allowedRead = await mintViaRoute(base, { name: 'v', tools: ['search_transactions'] }, { Authorization: `Bearer ${viewerToken}` });
-    expect(allowedRead.status).toBe(200);
-    const allowedWrite = await mintViaRoute(base, { name: 'a', tools: ['categorize_transaction', 'get_operation_result'] }, { Authorization: `Bearer ${adminToken}` });
-    expect(allowedWrite.status).toBe(200);
-    expect((sdb.prepare('SELECT user_id FROM mcp_client_tokens WHERE id = @id').get({ id: allowedWrite.body.meta.id }) as any).user_id).toBe(admin.id);
+    const viewerMint = await mintViaRoute(base, { name: 'v', tools: ['categorize_transaction'] }, { Authorization: `Bearer ${viewerToken}` });
+    expect(viewerMint.status).toBe(200);
+    grantProfileTools(sdb, { userId: viewer.id, role: 'viewer' }, ['search_transactions']);
+    const vc = await connect(base, viewerMint.body.token);
+    expect((await vc.listTools()).tools.map((t) => t.name)).toEqual(['search_transactions']);
+    await vc.close();
+
+    const adminMint = await mintViaRoute(base, { name: 'a' }, { Authorization: `Bearer ${adminToken}` });
+    expect(adminMint.status).toBe(200);
+    expect((sdb.prepare('SELECT user_id FROM mcp_client_tokens WHERE id = @id').get({ id: adminMint.body.meta.id }) as any).user_id).toBe(admin.id);
+    grantProfileTools(sdb, { userId: admin.id, role: 'admin' }, ['categorize_transaction']);
+    const ac = await connect(base, adminMint.body.token);
+    // A write tool brings get_operation_result along, so the client can read back the outcome later.
+    expect((await ac.listTools()).tools.map((t) => t.name).sort()).toEqual(['categorize_transaction', 'get_operation_result']);
+    await ac.close();
   });
 
   test('the client-token routes need browser proof (no Origin → 403 origin_required)', async () => {
@@ -224,9 +242,10 @@ describe('/mcp authentication', () => {
     expect((await rawInit(base, 'wmcp_' + 'A'.repeat(43))).status).toBe(401);
   });
 
-  test('revoked → zero tools, 401, and its grants are revoked', async () => {
+  test('revoked → zero tools and 401; the profile\'s grants stay for the other agents', async () => {
     const { base, db: sdb } = await start();
-    const minted = await mintViaRoute(base, { name: 'a', tools: ['search_transactions'] });
+    const minted = await mintViaRoute(base, { name: 'a' });
+    grantProfileTools(sdb, NO_AUTH_ADMIN, ['search_transactions']);
     const token: string = minted.body.token;
     expect((await rawInit(base, token)).status).toBe(200);
 
@@ -235,10 +254,10 @@ describe('/mcp authentication', () => {
     expect(((await res.json()) as any).revoked).toBe(true);
 
     expect((await rawInit(base, token)).status).toBe(401);
-    const listed = listClientTokens(sdb, { userId: null, role: 'admin', authEnabled: false });
+    const listed = listClientTokens(sdb, { userId: null, role: 'admin', authEnabled: false }, 'test');
     expect(listed[0].tools).toEqual([]);
     expect(listed[0].revoked_at).not.toBeNull();
-    expect(count(sdb, 'mcp_grants', 'revoked_at IS NULL')).toBe(0);
+    expect(count(sdb, 'mcp_grants', 'revoked_at IS NULL')).toBe(1);
     // Revoking a token that is already revoked, or does not exist, is a 404.
     const again = await bfetch(`${base}/api/mcp/client-tokens/${minted.body.meta.id}`, { method: 'DELETE' });
     expect(again.status).toBe(404);
@@ -246,7 +265,8 @@ describe('/mcp authentication', () => {
 
   test('rotate: the old token is 401 at once, the new one works with the same tools', async () => {
     const { base, db: sdb } = await start();
-    const minted = await mintViaRoute(base, { name: 'laptop', tools: ['search_transactions', 'get_cash_forecast'], expiresInDays: 90 });
+    const minted = await mintViaRoute(base, { name: 'laptop', expiresInDays: 90 });
+    grantProfileTools(sdb, NO_AUTH_ADMIN, ['search_transactions', 'get_cash_forecast']);
     const oldToken: string = minted.body.token;
 
     const res = await bfetch(`${base}/api/mcp/client-tokens/${minted.body.meta.id}/rotate`, { method: 'POST' });
@@ -267,15 +287,17 @@ describe('/mcp authentication', () => {
     expect((sdb.prepare('SELECT revoked_at FROM mcp_client_tokens WHERE id = @id').get({ id: minted.body.meta.id }) as any).revoked_at).not.toBeNull();
   });
 
-  test('rotate re-applies the mint rules (auth turned off since the write token was minted → 400, old token kept)', async () => {
+  test('rotate after auth was turned off: the new token works, and is offered no write tool', async () => {
     const { base, db: sdb } = await start();
     const admin = await makeUser(sdb, 'admin1', 'admin');
     enableAuth(sdb);
-    const minted = mintTestToken(sdb, ['update_transaction', 'get_operation_result'], { userId: admin.id, authEnabled: true });
+    const minted = mintTestToken(sdb, ['update_transaction', 'search_transactions'], { userId: admin.id, authEnabled: true });
     disableAuth(sdb);
     const out = rotateClientToken(sdb, minted.id, { userId: admin.id, role: 'admin', authEnabled: false }, 'test');
-    expect(out && out.ok).toBe(false);
-    expect((sdb.prepare('SELECT revoked_at FROM mcp_client_tokens WHERE id = @id').get({ id: minted.id }) as any).revoked_at).toBeNull();
+    expect(out && out.ok).toBe(true);
+    const client = await connect(base, (out as any).token);
+    expect((await client.listTools()).tools.map((t) => t.name)).toEqual(['search_transactions', 'get_operation_result']);
+    await client.close();
   });
 
   test('D3: an http-mcp operation raised while auth was on is stale (auth_disabled) if auth is turned off before it is approved', async () => {
@@ -363,28 +385,32 @@ describe('/mcp authentication', () => {
     expect((await rawInit(base, token)).status).toBe(401);
   });
 
-  test('a demoted user loses the write tools from tools/list, and a write call is 403', async () => {
+  test('a demoted user loses the grants made as admin, everywhere; a write call is 403; re-granted reads come back', async () => {
     const { base, db: sdb } = await start();
     const admin = await makeUser(sdb, 'admin1', 'admin');
     enableAuth(sdb);
     const { token, id } = mintTestToken(sdb, ['search_transactions', 'update_transaction'], { userId: admin.id, authEnabled: true });
 
     let client = await connect(base, token);
-    expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual(['search_transactions', 'update_transaction']);
+    expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual(['get_operation_result', 'search_transactions', 'update_transaction']);
     await client.close();
 
+    const grantId = resolveClientToken(sdb, token, 'test')!.grantByTool.get('update_transaction')!;
     sdb.prepare("UPDATE dashboard_users SET role = 'viewer' WHERE id = @id").run({ id: admin.id });
+    // Grants are made under a role: the ones made as admin no longer match, for a tab or a client alike.
+    client = await connect(base, token);
+    expect((await client.listTools()).tools.map((t) => t.name)).toEqual([]);
+    await client.close();
+    grantProfileTools(sdb, { userId: admin.id, role: 'viewer' }, ['search_transactions']);
     client = await connect(base, token);
     expect((await client.listTools()).tools.map((t) => t.name)).toEqual(['search_transactions']);
-    // Reads keep working for the demoted user.
     const read = await client.callTool({ name: 'search_transactions', arguments: { query: 'groceries' } });
     expect(JSON.parse((read.content as any)[0].text).total).toBe(2);
     await client.close();
 
-    // The engine refuses the write on its own, whatever the tool list showed.
+    // The engine refuses the write on its own, under the old grant.
     const resolved = resolveClientToken(sdb, token, 'test')!;
     expect(resolved.id).toBe(id);
-    const grantId = resolved.grantByTool.get('update_transaction')!;
     const refused = await callTool(sdb, resolved.scope, grantId, 'update_transaction', { id: firstTxnId(sdb), notes: 'x' }, 'http-mcp');
     expect(refused.ok).toBe(false);
     if (!refused.ok) expect(refused.status).toBe(403);
@@ -399,7 +425,8 @@ describe('/mcp authentication', () => {
     disableAuth(sdb);
 
     const client = await connect(base, token);
-    expect((await client.listTools()).tools.map((t) => t.name)).toEqual(['search_transactions']);
+    // get_operation_result (granted with the write tool while auth was on) only reads back this client's own outcomes.
+    expect((await client.listTools()).tools.map((t) => t.name)).toEqual(['search_transactions', 'get_operation_result']);
     await client.close();
 
     const resolved = resolveClientToken(sdb, token, 'test')!;
@@ -551,10 +578,11 @@ describe('token audit and operation labels', () => {
 });
 
 describe('mint rules in the module', () => {
-  test('mintClientToken refuses an empty tool list and a hidden-character name', () => {
+  test('mintClientToken needs no tools and refuses a hidden-character name', () => {
     const sdb = createTestDb();
     const owner = { userId: null, role: 'admin' as const, profile: 'test', authEnabled: false };
-    expect(mintClientToken(sdb, owner, { name: 'x', tools: [] })).toMatchObject({ ok: false, status: 400 });
+    expect(mintClientToken(sdb, owner, { name: 'x' })).toMatchObject({ ok: true });
+    expect(mintClientToken(sdb, owner, { name: 'x', tools: [] })).toMatchObject({ ok: true });
     expect(mintClientToken(sdb, owner, { name: 'bad‮name', tools: ['get_cash_forecast'] })).toMatchObject({ ok: false, status: 400 });
     expect(mintClientToken(sdb, owner, { name: '   ', tools: ['get_cash_forecast'] })).toMatchObject({ ok: false, status: 400 });
   });
@@ -569,81 +597,122 @@ describe('mint rules in the module', () => {
 
     const asViewer = { userId: viewer.id, role: 'viewer' as const, authEnabled: true };
     const asAdmin = { userId: admin.id, role: 'admin' as const, authEnabled: true };
-    expect(listClientTokens(sdb, asViewer).map((t) => t.name)).toEqual(['viewer token']);
-    expect(listClientTokens(sdb, asAdmin).map((t) => t.name).sort()).toEqual(['admin token', 'viewer token']);
+    expect(listClientTokens(sdb, asViewer, 'test').map((t) => t.name)).toEqual(['viewer token']);
+    expect(listClientTokens(sdb, asAdmin, 'test').map((t) => t.name).sort()).toEqual(['admin token', 'viewer token']);
     expect(revokeClientToken(sdb, a.id, asViewer)).toBe(false);
     expect(revokeClientToken(sdb, a.id, asAdmin)).toBe(true);
   });
 });
 
-describe('P1: change a token\'s tools', () => {
-  async function adminWithAuth() {
-    const d = createTestDb();
-    seedTestData(d);
-    const admin = await makeUser(d, 'admin1', 'admin');
-    enableAuth(d);
-    return { d, admin };
-  }
+describe('a token follows Agent access live', () => {
+  const asNoAuth = { ...NO_AUTH_ADMIN, authEnabled: false };
+  const tokenTools = (d: Database) => listClientTokens(d, asNoAuth, 'test')[0].tools;
 
-  test('re-issues the grant set: the new list replaces the old, the token and its expiry stay', async () => {
-    const { updateClientTokenTools } = await import('../mcp/client-tokens.js');
-    const { d, admin } = await adminWithAuth();
-    const { id, token } = mintTestToken(d, ['search_transactions'], { userId: admin.id, authEnabled: true });
-    const before = listClientTokens(d, { userId: admin.id, role: 'admin', authEnabled: true })[0];
-    const out = updateClientTokenTools(d, id, { userId: admin.id, role: 'admin', authEnabled: true }, ['get_cash_forecast', 'update_transaction', 'get_operation_result'], 'test');
-    expect(out && out.ok).toBe(true);
-    const after = listClientTokens(d, { userId: admin.id, role: 'admin', authEnabled: true })[0];
-    expect(after.tools.sort()).toEqual(['get_cash_forecast', 'get_operation_result', 'update_transaction']);
-    expect(after.expires_at).toBe(before.expires_at);
-    const resolved = resolveClientToken(d, token, 'test')!;
-    expect(resolved.grantByTool.has('search_transactions')).toBe(false);
-    expect(resolved.grantByTool.has('get_cash_forecast')).toBe(true);
+  test('a grant made from one session is visible to another session and to a client token; revoke-all clears both', async () => {
+    const { base, db: sdb } = await start();
+    const { token } = mintTestToken(sdb, []);
+    const tabA = testScope();
+    const tabB = testScope(); // another browser: a different agent session id
+    grantTools(sdb, tabA, ['get_spending_summary', 'search_transactions']);
+    expect(exposedTools(sdb, tabB).map((t) => t.name).sort()).toEqual(['get_spending_summary', 'search_transactions']);
+    const client = await connect(base, token);
+    expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual(['get_spending_summary', 'search_transactions']);
+    const result = await client.callTool({ name: 'get_spending_summary', arguments: {} });
+    expect(result.isError).toBeFalsy();
+    await client.close();
+
+    expect(revokeAllForProfile(sdb, tabB)).toBe(2);
+    expect(exposedTools(sdb, tabA)).toEqual([]);
+    expect(tokenTools(sdb)).toEqual([]);
+    const after = await connect(base, token);
+    expect((await after.listTools()).tools).toEqual([]);
+    await after.close();
   });
 
-  test('the mint rules apply again: a write tool with auth off is refused and the old set is kept', async () => {
-    const { updateClientTokenTools } = await import('../mcp/client-tokens.js');
-    const d = createTestDb();
-    const { id } = mintTestToken(d, ['search_transactions']);
-    const out = updateClientTokenTools(d, id, { userId: null, role: 'admin', authEnabled: false }, ['update_transaction'], 'test');
-    expect(out).toMatchObject({ ok: false, status: 400 });
-    expect(listClientTokens(d, { userId: null, role: 'admin', authEnabled: false })[0].tools).toEqual(['search_transactions']);
+  test('the grant lifetime ends it for every surface', async () => {
+    const sdb = createTestDb();
+    seedTestData(sdb);
+    mintTestToken(sdb, ['search_transactions']);
+    expect(tokenTools(sdb)).toEqual(['search_transactions']);
+    sdb.prepare("UPDATE mcp_grants SET expires_at = '2020-01-01T00:00:00.000Z'").run();
+    expect(tokenTools(sdb)).toEqual([]);
+    expect(exposedTools(sdb, testScope())).toEqual([]);
   });
 
-  test('a tool whose policy is Off cannot be added; a revoked token and a stranger get null', async () => {
-    const { updateClientTokenTools } = await import('../mcp/client-tokens.js');
+  test('with auth on, one user\'s grants are not another\'s, in a tab or a client', async () => {
+    const sdb = createTestDb();
+    seedTestData(sdb);
+    const a = await makeUser(sdb, 'alice', 'admin');
+    const b = await makeUser(sdb, 'bob', 'admin');
+    enableAuth(sdb);
+    grantTools(sdb, testScope({ userId: a.id }), ['search_transactions']);
+    const tokenA = mintTestToken(sdb, [], { userId: a.id, authEnabled: true });
+    const tokenB = mintTestToken(sdb, [], { userId: b.id, authEnabled: true });
+    expect(resolveClientToken(sdb, tokenA.token, 'test')!.grants.map((g) => g.tool_name)).toEqual(['search_transactions']);
+    expect(resolveClientToken(sdb, tokenB.token, 'test')!.grants).toEqual([]);
+    expect(exposedTools(sdb, testScope({ userId: b.id }))).toEqual([]);
+    // Bob's revoke-all leaves Alice's grant alone.
+    expect(revokeAllForProfile(sdb, testScope({ userId: b.id }))).toBe(0);
+    expect(exposedTools(sdb, testScope({ userId: a.id })).map((t) => t.name)).toEqual(['search_transactions']);
+  });
+
+  test('a viewer still cannot be granted a write tool, from any surface', async () => {
+    const sdb = createTestDb();
+    const viewer = await makeUser(sdb, 'viewer1', 'viewer');
+    enableAuth(sdb);
+    const out = grantLocalAccess(sdb, testScope({ userId: viewer.id, role: 'viewer' }), ['update_transaction']);
+    expect(out).toMatchObject({ ok: false, status: 403, code: 'role_forbidden' });
+  });
+
+  test('with auth off a client\'s write call is refused even under a live grant', async () => {
+    const sdb = createTestDb();
+    seedTestData(sdb);
+    const { token } = mintTestToken(sdb, ['update_transaction']);
+    const resolved = resolveClientToken(sdb, token, 'test')!;
+    const grantId = listClientGrantId(sdb, 'update_transaction');
+    const refused = await callTool(sdb, resolved.scope, grantId, 'update_transaction', { id: firstTxnId(sdb), notes: 'x' }, 'http-mcp');
+    expect(refused).toMatchObject({ ok: false, status: 403 });
+    expect(count(sdb, 'mcp_operations')).toBe(0);
+  });
+
+  test('a tab-only tool is refused over /mcp even with its grant id', async () => {
+    const sdb = createTestDb();
+    seedTestData(sdb);
+    const { token } = mintTestToken(sdb, ['open_tab']);
+    const resolved = resolveClientToken(sdb, token, 'test')!;
+    expect(resolved.grantByTool.has('open_tab')).toBe(false);
+    const refused = await callTool(sdb, resolved.scope, listClientGrantId(sdb, 'open_tab'), 'open_tab', { tab: 'transactions' }, 'http-mcp');
+    expect(refused).toMatchObject({ ok: false, status: 404, code: 'unknown_tool' });
+  });
+
+  test('a tool turned Off is not offered to a client, granted or not', async () => {
     const { setPolicy } = await import('../mcp/policies.js');
-    const { d, admin } = await adminWithAuth();
-    const other = await makeUser(d, 'viewer1', 'viewer');
-    const { id } = mintTestToken(d, ['search_transactions'], { userId: admin.id, authEnabled: true });
-    setPolicy(d, { userId: admin.id, role: 'admin', authEnabled: true }, 'get_cash_forecast', 'off');
-    expect(updateClientTokenTools(d, id, { userId: admin.id, role: 'admin', authEnabled: true }, ['get_cash_forecast'], 'test')).toMatchObject({ ok: false, status: 400 });
-    expect(updateClientTokenTools(d, id, { userId: other.id, role: 'viewer', authEnabled: true }, ['search_transactions'], 'test')).toBeNull();
-    revokeClientToken(d, id, { userId: admin.id, role: 'admin', authEnabled: true });
-    expect(updateClientTokenTools(d, id, { userId: admin.id, role: 'admin', authEnabled: true }, ['search_transactions'], 'test')).toBeNull();
+    const sdb = createTestDb();
+    mintTestToken(sdb, ['get_cash_forecast', 'search_transactions']);
+    setPolicy(sdb, asNoAuth, 'get_cash_forecast', 'off');
+    expect(tokenTools(sdb)).toEqual(['search_transactions']);
   });
 
-  test('minting a token with a tool whose policy is Off is refused (Off means not grantable, for clients too)', async () => {
-    const { setPolicy } = await import('../mcp/policies.js');
-    const d = createTestDb();
-    setPolicy(d, { userId: null, role: 'admin', authEnabled: false }, 'get_cash_forecast', 'off');
-    const out = mintClientToken(d, { userId: null, role: 'admin', profile: 'test', authEnabled: false }, { name: 'x', tools: ['get_cash_forecast'] });
-    expect(out).toMatchObject({ ok: false, status: 400 });
-    expect(count(d, 'mcp_client_tokens')).toBe(0);
+  test('a legacy token grant row (from a token\'s own tool list) gives nothing', () => {
+    const sdb = createTestDb();
+    const { id, token } = mintTestToken(sdb, []);
+    sdb.prepare(`INSERT INTO mcp_grants (id, batch_id, tool_name, schema_digest, user_id, role, profile, origin, session_generation, created_at, expires_at)
+      VALUES ('legacy', 'b', 'search_transactions', @digest, NULL, 'admin', 'test', 'http-mcp-client', @session, @now, @exp)`).run({
+      digest: schemaDigest('search_transactions'), session: `tok:${id}`, now: new Date().toISOString(), exp: new Date(Date.now() + 86_400_000).toISOString(),
+    });
+    expect(resolveClientToken(sdb, token, 'test')!.grants).toEqual([]);
+    expect(exposedTools(sdb, testScope())).toEqual([]);
   });
 
-  test('PUT /api/mcp/client-tokens/:id/tools: browser proof required; owner changes the set', async () => {
-    const { d, admin } = await adminWithAuth();
-    setInitialProfile('test', d);
-    const { server } = await startDashboardServer(d, 0);
-    servers.push(server);
-    const base = `http://localhost:${server.port}`;
-    const bearer = (await verifyLogin(d, 'admin1', 'password123'))!.token;
-    const { id } = mintTestToken(d, ['search_transactions'], { userId: admin.id, authEnabled: true });
-    const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${bearer}` };
-    const body = JSON.stringify({ tools: ['get_cash_forecast'] });
-    expect((await fetch(`${base}/api/mcp/client-tokens/${id}/tools`, { method: 'PUT', headers, body })).status).toBe(403);
-    const ok = await bfetch(`${base}/api/mcp/client-tokens/${id}/tools`, { method: 'PUT', headers, body });
-    expect(ok.status).toBe(200);
-    expect(((await ok.json()) as any).meta.tools).toEqual(['get_cash_forecast']);
+  test('PUT /api/mcp/client-tokens/:id/tools is gone (a token has no tool list to edit)', async () => {
+    const { base, db: sdb } = await start();
+    const { id } = mintTestToken(sdb, []);
+    const res = await bfetch(`${base}/api/mcp/client-tokens/${id}/tools`, { method: 'PUT', headers: JSON_HEADERS, body: JSON.stringify({ tools: ['get_cash_forecast'] }) });
+    expect(res.status).toBe(404);
   });
 });
+
+/** The live grant id for `tool` in the auth-off profile list (what a tab would hold). */
+function listClientGrantId(d: Database, tool: string): string {
+  return (d.prepare("SELECT id FROM mcp_grants WHERE tool_name = @tool AND revoked_at IS NULL").get({ tool }) as { id: string }).id;
+}

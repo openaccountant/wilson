@@ -27,7 +27,7 @@ import {
   placeholderPxFor,
 } from '../mcp/confirmation-card.js';
 import {
-  WILSON_MCP_SESSION_KEY,
+  agentSessionId,
   WILSON_OPEN_AGENT_PANEL_EVENT,
   WILSON_GRANTS_CHANGED_EVENT,
   WILSON_AGENT_STATE_CHANGED_EVENT,
@@ -43,6 +43,8 @@ import {
   createOperationLedger,
   createReconcileScheduler,
   endChromeCall,
+  executeFormStandIn,
+  executionKind,
   executePageTool,
   executeServerTool,
   grantForCall,
@@ -54,6 +56,9 @@ import {
   sessionChangeFromEvent,
   sessionChangeFromStorage,
   staleGrantRefusal,
+  standInNames,
+  waitUntil,
+  type AutoOpen,
   type AgentCall,
   type ChromeCallEnd,
   type LiveToolDescriptor,
@@ -82,7 +87,6 @@ interface ToolAnnotations {
 type McpOperation = AgentPendingOperation & { outcome_json?: string | null };
 
 const AUTH_KEY = 'wilson_auth_token';
-const SESSION_KEY = WILSON_MCP_SESSION_KEY;
 const OPEN_PANEL_EVENT = WILSON_OPEN_AGENT_PANEL_EVENT;
 const GRANTS_CHANGED_EVENT = WILSON_GRANTS_CHANGED_EVENT;
 const STATE_CHANGED_EVENT = WILSON_AGENT_STATE_CHANGED_EVENT;
@@ -104,7 +108,7 @@ function authHeaders(): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
-/** Every request names this tab by header (never in the URL), so the server can scope grants and operations to it. */
+/** Every request names this tab's agent session by header (never in the URL): it scopes operations and audit rows; grants are profile-wide. */
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     ...init,
@@ -122,19 +126,9 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-/**
- * Fresh per browser tab: sessionStorage is never shared across tabs, even
- * same-origin ones, so two tabs naturally get independent grants without
- * any extra bookkeeping — this alone satisfies the "two tabs, different
- * grants" acceptance case.
- */
+/** This browser's agent session id, shared by every Wilson tab. It names the caller in Activity; grants are profile-wide, so it grants nothing by itself. */
 function getSessionGeneration(): string {
-  let id = sessionStorage.getItem(SESSION_KEY);
-  if (!id) {
-    id = crypto.randomUUID();
-    sessionStorage.setItem(SESSION_KEY, id);
-  }
-  return id;
+  return agentSessionId();
 }
 
 // ── Forensic Noir, in constants ──────────────────────────────────────────────
@@ -178,6 +172,13 @@ function localTime(iso: string): string {
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString();
 }
+
+/**
+ * What the AGENT ACCESS badge means, in one sentence. Verified against mcp/policies.ts: a tool call needs a live grant you
+ * create in this panel (per tab, time-limited), and data changes always wait for your approval.
+ */
+const AGENT_ACCESS_HINT =
+  'Agent access: lets an AI agent or MCP client use tools you grant, for a limited time. Nothing is shared until you grant a tool here, and every change waits for your approval.';
 
 const CHIP_COLOR = { green: T.green, red: T.red, amber: T.amber, muted: T.muted } as const;
 
@@ -759,10 +760,31 @@ function pageRegistry() {
   return getPageRegistry(window as unknown as Parameters<typeof getPageRegistry>[0]);
 }
 
+/** How long a call that opened a tab waits for that tab's handler (or a form's runner, which waits for its option lists). */
+const HANDLER_WAIT_MS = 5000;
+
+/**
+ * A call to a tab's tool from another tab opens that tab through React's own navigation (the page registry's `navigate`,
+ * the same route `open_tab` takes, refusals included), then waits for the handler the tab mounts.
+ */
+function autoOpen(): AutoOpen {
+  const registry = pageRegistry();
+  return {
+    refusal: (tab) => registry.navigateRefusal?.(tab),
+    open: async (tab, signal) => {
+      if (!registry.navigate) return { error: { code: 'unavailable', message: `The ${tab} tab cannot be opened from here right now. Reload the page.` } };
+      return registry.navigate(tab, signal);
+    },
+    waitForHandler: (name, signal) => waitUntil((fn) => registry.subscribe(fn), () => registry.getHandler(name) !== undefined, signal, HANDLER_WAIT_MS),
+  };
+}
+
 /**
  * What a registered tool does when the agent calls it. A page tool is authorized by the server first and then run by
- * the tab's own handler (a React component registered it in the page registry); every other tool is one server call.
- * The server's `classification` decides which: nothing here names a tool.
+ * the tab's own handler (a React component registered it in the page registry), after opening its tab if another one
+ * shows. A declarative tool registered here is its form's stand-in: it opens the form's tab and submits through the
+ * form's runner. Every other tool is one server call, on any tab (it needs no screen). The server's `classification` and
+ * `exposure` decide which: nothing here names a tool.
  */
 /** Chrome 156.0.8078.74 calls `execute(args)` with no second argument; later builds pass `{ signal }`. */
 const NEVER_ABORTS = new AbortController().signal;
@@ -771,16 +793,32 @@ const callSignal = (options?: { signal?: AbortSignal }) => options?.signal ?? NE
 function makeExecute(tool: LiveToolDescriptor): (args: Record<string, unknown>, options?: { signal?: AbortSignal }) => Promise<unknown> {
   // Every refusal and failure is RETURNED as `{ error: { code, message } }`: Chrome 154 replaces a thrown error with a
   // generic "Tool was executed but the invocation failed", so the agent would never read what to do next (L4).
-  if (tool.classification !== 'page') {
-    return (args, options) => trackCall(tool.name, (call) => executeServerTool(() => callWithGrant(tool.name, args, 'imperative', options?.signal, call)));
+  const kind = executionKind(tool);
+  if (kind === 'stand-in') {
+    return (args, options) =>
+      trackCall(tool.name, (call) =>
+        executeFormStandIn({
+          tool,
+          args: args ?? {},
+          signal: callSignal(options),
+          runtime: pageRegistry(),
+          autoOpen: autoOpen(),
+          // The form's own submit path, with this agent call's identity: `toolcancel` withdraws its card like any other.
+          callServer: (params, signal) => callWithGrant(tool.name, params, 'declarative', signal, call),
+        })
+      );
+  }
+  if (kind === 'server') {
+    return (args, options) => trackCall(tool.name, (call) => executeServerTool(() => callWithGrant(tool.name, args ?? {}, 'imperative', callSignal(options), call)));
   }
   return (args, options) =>
     trackCall(tool.name, (call) =>
       executePageTool({
         tool,
-        args,
+        args: args ?? {},
         signal: callSignal(options),
         runtime: pageRegistry(),
+        autoOpen: autoOpen(),
         serverCall: (signal) => {
           const grant = grantForCall(tool.name, grantIdByTool, lastGrantIdByTool);
           if (!grant) return Promise.reject(revokedToolError(tool.name));
@@ -807,8 +845,10 @@ function makeExecute(tool: LiveToolDescriptor): (args: Record<string, unknown>, 
 let liveTools: LiveToolDescriptor[] = [];
 
 /**
- * Make the registered tools match the live set for the tab that is showing: abort what is no longer wanted (a revoked
- * grant, the kill switch, the previous tab's tools), register what is new. Runs from `scheduler` only, one pass at a time.
+ * Make the registered tools match the live set: abort what is no longer wanted (a revoked grant, the kill switch, a
+ * form's stand-in once the form shows), register what is new (a form's stand-in once the form is gone). Then tell the
+ * forms which stand-ins are registered: a form advertises itself only once its stand-in is gone. Runs from `scheduler`
+ * only, one pass at a time.
  */
 async function reconcileRegistrations(): Promise<void> {
   const modelContext = document.modelContext;
@@ -827,6 +867,7 @@ async function reconcileRegistrations(): Promise<void> {
     // or a change (returns an operation to wait on while the user answers the card). Nothing here classifies.
     makeExecute,
   });
+  registry.setStandIns(standInNames(liveTools, registeredTools.keys()));
 }
 
 /** A tab change (unmount, mount, active tab) lands as three registry notifications: one pass, 50 ms later. */
@@ -910,14 +951,14 @@ async function syncRegisteredTools(): Promise<void> {
   // Forms first: they need the live set even where the browser has no `modelContext` to register with.
   publishLiveSet(tools);
 
-  // Only the tools the server marks imperative are registered, and a tab's tools only while the tab shows. A
-  // declarative tool is exposed by its form alone, so no name is ever registered both ways.
+  // Every live tool is registered on every tab. A declarative tool is exposed by its form while the form shows and by
+  // its imperative stand-in everywhere else, never both at once.
   await scheduler.flush();
 }
 
 // ── The floating panel ───────────────────────────────────────────────────────
 //
-// Status, the kill switch, this tab's grants, what is waiting for you, and the
+// Status, the kill switch, the profile's grants, what is waiting for you, and the
 // last five calls. Policies, grant lifetime, client tokens and the full log live
 // in Settings -> Agent access; the panel links there. Both read the same state.
 
@@ -930,10 +971,26 @@ function buildPanel(): void {
   const dot = el('span', `display:inline-block;width:8px;height:8px;border-radius:50%;background:${T.muted};`);
   const launcherLabel = el('span', `font:600 11px ${T.mono};letter-spacing:.08em;`, 'AGENT ACCESS');
   launcher.append(dot, launcherLabel);
+  launcher.setAttribute?.('aria-label', AGENT_ACCESS_HINT);
+  // Phone widths: collapse to a 32px dot-only button tucked into the corner so it stops covering cards (#180).
+  const compact = typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 640px)') : null;
+  const applyCompact = () => {
+    const on = !!compact?.matches;
+    launcherLabel.style.display = on ? 'none' : '';
+    launcher.style.width = on ? '32px' : '';
+    launcher.style.height = on ? '32px' : '';
+    launcher.style.padding = on ? '0' : '7px 12px';
+    launcher.style.justifyContent = on ? 'center' : '';
+    launcher.style.bottom = on ? '8px' : '16px';
+    launcher.style.left = on ? '8px' : '16px';
+    launcher.style.opacity = on ? '0.85' : '1';
+  };
+  applyCompact();
+  compact?.addEventListener?.('change', applyCompact);
 
   const panel = el(
     'div',
-    `${FONT}position:fixed;bottom:56px;left:16px;z-index:2147483646;width:300px;max-height:70vh;overflow:auto;box-sizing:border-box;` +
+    `${FONT}position:fixed;bottom:56px;left:16px;z-index:2147483646;width:min(300px,calc(100vw - 32px));max-height:70vh;overflow:auto;box-sizing:border-box;` +
       `background:${T.bg};border:1px solid ${T.border};border-radius:${T.radius};padding:14px;box-shadow:0 8px 24px rgba(0,0,0,.5);`,
   );
   panel.hidden = true;
@@ -969,13 +1026,15 @@ function buildPanel(): void {
     // Dot and launcher first: they must be right even while the panel is closed.
     const state = agentState;
     dot.style.background = state ? CHIP_COLOR[statusDot(state) === 'green' ? 'green' : statusDot(state) === 'red' ? 'red' : 'muted'] : T.muted;
-    launcher.title = !state ? 'Agent access' : !state.enabled ? 'Agent access is off' : 'Agent access';
+    const hint = !state ? AGENT_ACCESS_HINT : !state.enabled ? "Agent access is off. No agent, Wilson's own Chat included, can use any tool." : AGENT_ACCESS_HINT;
+    launcher.title = hint;
+    launcher.setAttribute?.('aria-label', hint);
     if (panel.hidden) return;
 
     panel.replaceChildren();
     panel.style.borderColor = state && !state.enabled ? `${T.red}80` : T.border;
 
-    panel.append(el('div', 'font-weight:700;font-size:13px;margin-bottom:2px;', document.modelContext ? 'Agent access for this tab' : 'WebMCP is not available in this browser'));
+    panel.append(el('div', 'font-weight:700;font-size:13px;margin-bottom:2px;', document.modelContext ? 'Agent access' : 'WebMCP is not available in this browser'));
     if (!document.modelContext) panel.append(el('div', `color:${T.muted};font-size:11px;`, 'Chrome origin trial only. External MCP clients still work.'));
 
     if (!state) {
@@ -1001,7 +1060,7 @@ function buildPanel(): void {
     killRow.append(toggle);
     kill.append(killRow);
     if (!state.enabled) {
-      kill.append(el('div', `color:${T.red};margin-top:6px;`, 'Agent access is off. No tools are exposed to any agent or MCP client.'));
+      kill.append(el('div', `color:${T.red};margin-top:6px;`, "Agent access is off. Wilson's own Chat cannot use your data, and no tools are exposed to any outside agent or MCP client."));
     } else if (confirmingOff) {
       kill.append(el('div', `color:${T.muted};margin:6px 0;`, 'Turn off agent access? Every grant is revoked and pending approvals are rejected, in every profile.'));
       const row = el('div', 'display:flex;gap:8px;');
@@ -1009,7 +1068,7 @@ function buildPanel(): void {
       kill.append(row);
     } else {
       const live = state.tools.filter((t) => t.grant).length;
-      kill.append(el('div', `color:${live > 0 ? T.green : T.muted};margin-top:4px;`, `${live} tool${live === 1 ? '' : 's'} live in this tab · ${state.pending.length} pending`));
+      kill.append(el('div', `color:${live > 0 ? T.green : T.muted};margin-top:4px;`, `${live} tool${live === 1 ? '' : 's'} live for agents · ${state.pending.length} pending`));
     }
     panel.append(kill);
 
@@ -1017,7 +1076,7 @@ function buildPanel(): void {
     const rows = buildToolRows(state, state.role);
     const granted = new Set(rows.filter((r) => r.grantState.kind === 'granted').map((r) => r.name));
     const wanted = draft ?? new Set(granted);
-    const grants = section('This tab');
+    const grants = section('Every agent');
     for (const row of rows) {
       const line = el('label', `display:flex;align-items:center;gap:8px;padding:3px 0;${row.grantable || granted.has(row.name) ? '' : 'opacity:.5;'}`);
       const box = document.createElement('input') as HTMLInputElement;

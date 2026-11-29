@@ -41,6 +41,11 @@ export interface OperationView {
   bank_data: string | null;
   /** Present for `kind='read'` only. */
   read: ReadView | null;
+  /**
+   * A dashboard Chat operation's raw arguments (JSON), so its approval card shows what will be written: a chat write
+   * has no summary or before/after of its own. Null for every other source, whose cards use those instead.
+   */
+  args_json: string | null;
   before_json: string | null;
   after_json: string | null;
   transaction_id: number | null;
@@ -128,6 +133,7 @@ export function toOperationView(op: McpOperation, viewer: OperationViewer): Oper
     summary: op.summary,
     bank_data: op.bank_data,
     read: readViewOf(op, viewer),
+    args_json: op.source === 'chat' ? op.args_json : null,
     before_json: op.before_json,
     after_json: op.after_json,
     transaction_id: op.transaction_id,

@@ -1,7 +1,7 @@
 import type { TokenRevealModel } from '@webmcp-token-reveal';
 
 /**
- * The one place a client token's plaintext is shown. It is not rendered while this tab holds a live agent grant
+ * The one place a client token's plaintext is shown. It is not rendered while agents hold a live grant
  * (an agent that can read the page would read the token too), and the panel wipes its copy after 30 s.
  */
 export function TokenRevealModal({
@@ -28,7 +28,7 @@ export function TokenRevealModal({
         {model.kind === 'blocked' ? (
           <>
             <p className="text-xs text-text-muted">
-              An agent that can read this page could read the token too, so it stays hidden while this tab has live agent grants.
+              An agent that can read this page could read the token too, so it stays hidden while agents have live grants.
             </p>
             <div className="text-xs text-yellow">{model.message}</div>
             <div className="flex gap-2">
@@ -37,7 +37,7 @@ export function TokenRevealModal({
                 disabled={revoking}
                 className="px-3 py-1.5 rounded text-xs font-medium cursor-pointer border-none bg-red/20 text-red hover:bg-red/30 disabled:opacity-40 disabled:cursor-default"
               >
-                {revoking ? 'Revoking…' : "Revoke this tab's agent grants"}
+                {revoking ? 'Revoking…' : 'Revoke all agent grants'}
               </button>
             </div>
           </>

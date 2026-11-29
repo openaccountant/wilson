@@ -14,7 +14,7 @@ import { ClientTokensPanel } from './ClientTokensPanel';
  * Settings -> Agent access: the user's control center for everything an AI agent can do in Wilson. One state
  * (`GET /api/mcp/state`) feeds it and the bridge's floating panel, so they cannot disagree.
  *
- * Top to bottom: the global kill switch, what each tool may do (Off / Ask / Allow) and what this tab has been granted,
+ * Top to bottom: the global kill switch, what each tool may do (Off / Ask / Allow) and what agents have been granted,
  * how long new grants last, anything waiting on you, the activity log, and external MCP clients.
  */
 export function AgentAccessCenter() {
@@ -45,7 +45,7 @@ export function AgentAccessCenter() {
         {error ? (
           <div className="border border-border rounded-lg p-4 text-xs text-red bg-surface-raised">{error}</div>
         ) : (
-          <div className="h-[160px] animate-pulse bg-border-muted rounded-lg" />
+          <div className="h-[160px] bg-border-muted/30 rounded-lg" />
         )}
       </div>
     );
@@ -59,7 +59,10 @@ export function AgentAccessCenter() {
       <div>
         <h2 className="text-xs text-text-secondary uppercase tracking-wide mb-1">Agent access</h2>
         <p className="text-xs text-text-muted">
-          What an AI agent may do in Wilson. Nothing is exposed until you grant it, and changes to your data always wait for your approval.
+          What an AI agent may do in Wilson. An outside agent gets nothing until you grant it, and changes to your data always wait for your approval.
+        </p>
+        <p className="text-xs text-text-muted mt-1" data-testid="agent-grants-scope">
+          Grants apply to every agent: this browser&apos;s tabs, other browsers on this dashboard, and outside MCP clients.
         </p>
       </div>
 
@@ -108,7 +111,7 @@ export function AgentAccessCenter() {
           onClick={() => void change(() => agentApi('/api/mcp/grants/revoke-session', { method: 'POST', body: JSON.stringify({}) }))}
           className="px-3 py-1.5 rounded text-xs font-medium cursor-pointer border border-border bg-transparent text-red hover:bg-red/10 disabled:opacity-40 disabled:cursor-default"
         >
-          Revoke all in this tab
+          Revoke all agent grants
         </button>
       </div>
 

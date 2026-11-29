@@ -7,24 +7,28 @@
  *
  *  - `wmcp_` + base64url(32 random bytes), shown ONCE at mint. Only its sha256 and
  *    a 12-character display prefix are stored. No read path returns either.
- *  - Its tools are `mcp_grants` rows with session_generation `tok:<id>` and origin
- *    `http-mcp-client`, expiring with the token. Only tools whose `transports`
- *    include `http-mcp` can be granted.
- *  - While dashboard auth is off a token may carry read tools only: without auth the
- *    client could approve its own cards with `curl`, so the human gate would be
- *    fiction. Viewers may mint read tools only.
+ *  - A token carries no tools of its own. It identifies the client (its name in
+ *    Activity and on the approval card; revocable; expiring) and may use whatever
+ *    its owner has granted in Agent access right now: the profile's one grant list
+ *    (per user with auth on), shared with every browser tab. Only tools whose
+ *    `transports` include `http-mcp` are offered, so tab-only tools never are.
+ *  - While dashboard auth is off a client is offered read tools only: without auth
+ *    the client could approve its own cards with `curl`, so the human gate would be
+ *    fiction (`callTool` refuses such a write again). Viewers cannot hold write grants.
+ *  - Tokens minted before grants were profile-wide carried their own tool list as
+ *    grant rows under `tok:<id>`. Those rows are ignored (see store.ts) and die with
+ *    the token or its expiry.
  *  - Every use re-reads the owner (`dashboard_users`) so a deactivated user's token
  *    stops working with no sweep. Tokens live in the per-profile database, so a
  *    profile switch makes them unknown (401).
  *  - Revoke and rotate take effect immediately.
  */
-import { retiredNameHint } from './tool-names.js';
 import { createHash, randomBytes } from 'node:crypto';
 import type { Database } from '../db/compat-sqlite.js';
 import { isAuthEnabled } from '../dashboard/auth.js';
-import { createGrants, dbTimeMs, listGrantsForSession, revokeGrantsForSession, type McpGrant, type Role } from './store.js';
+import { dbTimeMs, grantOwnerAllowed, listProfileGrants, revokeGrantsForSession, type McpGrant, type Role } from './store.js';
 import { KILL_SWITCH_MESSAGE, getKillSwitchEpoch, isAgentAccessEnabled } from './global-state.js';
-import { getToolDef, isWriteTool, schemaDigest, type McpToolDef } from './tool-catalog.js';
+import { getToolDef, isWriteTool, schemaDigest } from './tool-catalog.js';
 import { getEffectivePolicy } from './policies.js';
 import { hasHiddenChars } from './output.js';
 import type { RequestScope } from './engine.js';
@@ -57,7 +61,7 @@ export interface ClientTokenMeta {
   id: string;
   name: string;
   token_prefix: string;
-  /** Tools of the token's live grants; empty once revoked or expired. */
+  /** What the token can call right now: its owner's live grants offered over /mcp. Empty once revoked or expired. */
   tools: string[];
   created_at: string;
   expires_at: string;
@@ -95,45 +99,6 @@ function failure(status: number, code: TokenFailure['code'], error: string): Tok
   return { ok: false, status, code, error };
 }
 
-/**
- * The rules every mint and rotate applies to a tool list. `lookup` is the catalog
- * by default; tests pass their own to cover a tool that exists only in the tab.
- * Returns null when the list is allowed.
- */
-export function checkTokenTools(
-  tools: string[],
-  owner: { role: Role; authEnabled: boolean },
-  lookup: (name: string) => Pick<McpToolDef, 'classification' | 'transports'> | undefined = getToolDef
-): TokenFailure | null {
-  const unknown = tools.filter((name) => !lookup(name));
-  if (unknown.length > 0) {
-    // A retired name grants nothing: 404, with the new name in the message so the caller can fix the list.
-    const hinted = unknown.filter((n) => retiredNameHint(n));
-    return failure(
-      hinted.length > 0 ? 404 : 400,
-      'unknown_tool',
-      `Unknown tool(s): ${unknown.map((n) => `${n.slice(0, 30)}${retiredNameHint(n) ? `: ${retiredNameHint(n)}` : ''}`).join(', ')}`
-    );
-  }
-
-  const tabOnly = tools.filter((name) => !lookup(name)!.transports.includes('http-mcp'));
-  if (tabOnly.length > 0) {
-    return failure(400, 'invalid_args', `${tabOnly[0].slice(0, 30)} only works inside the dashboard tab and cannot be given to an external client.`);
-  }
-
-  const writers = tools.filter((name) => isWriteTool(lookup(name)!));
-  if (writers.length > 0) {
-    // Viewers first: it is the more specific refusal and it holds with auth on or off.
-    if (owner.role !== 'admin') {
-      return failure(403, 'role_forbidden', `Viewer accounts can only mint read-only tools: ${writers.join(', ')}`);
-    }
-    if (!owner.authEnabled) {
-      return failure(400, 'invalid_args', 'Enable dashboard auth to let external clients propose changes.');
-    }
-  }
-  return null;
-}
-
 function normalizeName(raw: string): string | null {
   const name = raw.trim();
   if (name.length === 0 || name.length > MAX_TOKEN_NAME) return null;
@@ -141,8 +106,43 @@ function normalizeName(raw: string): string | null {
   return name;
 }
 
-function metaOf(db: Database, row: TokenRow): ClientTokenMeta {
-  const tools = listGrantsForSession(db, tokenSession(row.id)).map((g) => g.tool_name);
+/**
+ * The grants a client token of this owner may use: the profile's live grants for the owner, made under the owner's
+ * current role, for tools offered on /mcp, with the current schema. One per tool (the longest-lived).
+ */
+export function clientUsableGrants(db: Database, owner: { userId: number | null; role: Role }, profile: string): McpGrant[] {
+  const byTool = new Map<string, McpGrant>();
+  for (const g of listProfileGrants(db, profile, { userId: owner.userId, profile })) {
+    const def = getToolDef(g.tool_name);
+    if (!def || !def.transports.includes('http-mcp')) continue;
+    if (g.schema_digest !== schemaDigest(def.name) || g.role !== owner.role || !grantOwnerAllowed(db, g)) continue;
+    byTool.set(g.tool_name, g);
+  }
+  return [...byTool.values()];
+}
+
+/** The owner's role right now, or null when the owner is gone or deactivated. `admin` for a token with no owner. */
+function liveRoleOf(db: Database, row: TokenRow): Role | null {
+  if (row.user_id === null) return 'admin';
+  const user = db.prepare('SELECT role, is_active FROM dashboard_users WHERE id = @id').get({ id: row.user_id }) as { role: Role; is_active: number } | undefined;
+  return user && user.is_active ? user.role : null;
+}
+
+function metaOf(db: Database, row: TokenRow, profile: string): ClientTokenMeta {
+  const live = !row.revoked_at && !killedBySwitch(row) && new Date(row.expires_at).getTime() > Date.now() && isAgentAccessEnabled();
+  const role = live ? liveRoleOf(db, row) : null;
+  const authOn = isAuthEnabled(db);
+  const tools =
+    role === null || (row.user_id === null && authOn)
+      ? []
+      : clientUsableGrants(db, { userId: row.user_id, role }, profile)
+          .filter((g) => {
+            const def = getToolDef(g.tool_name)!;
+            if (isWriteTool(def) && !authOn) return false;
+            if (def.minRole === 'admin' && role !== 'admin') return false;
+            return getEffectivePolicy(db, row.user_id, def.name) !== 'off';
+          })
+          .map((g) => g.tool_name);
   return {
     id: row.id,
     name: row.name,
@@ -171,65 +171,45 @@ function getRow(db: Database, id: string): TokenRow | null {
 function insertToken(
   db: Database,
   owner: TokenOwner,
-  input: { name: string; tools: string[]; expiresInDays: number; rotatedFrom?: string }
+  input: { name: string; expiresInDays: number; rotatedFrom?: string }
 ): MintResult {
-  // While the switch is off every tool reads as Off; say so, instead of pointing at the policy table.
   if (!isAgentAccessEnabled()) return failure(403, 'kill_switch', KILL_SWITCH_MESSAGE);
   const name = normalizeName(input.name);
   if (!name) return failure(400, 'invalid_args', `Token name must be 1-${MAX_TOKEN_NAME} visible characters.`);
-  const tools = [...new Set(input.tools)];
-  if (tools.length === 0) return failure(400, 'invalid_args', 'Choose at least one tool for this token.');
   if (!(TOKEN_EXPIRY_DAYS as readonly number[]).includes(input.expiresInDays)) {
     return failure(400, 'invalid_args', `expiresInDays must be one of ${TOKEN_EXPIRY_DAYS.join(', ')}.`);
-  }
-  const refused = checkTokenTools(tools, owner);
-  if (refused) return refused;
-  // Off means not grantable, for an external client as for a tab.
-  const off = tools.filter((name) => getEffectivePolicy(db, owner.userId, name) === 'off');
-  if (off.length > 0) {
-    return failure(400, 'invalid_args', `${off.map((n) => `"${n}"`).join(', ')} ${off.length === 1 ? 'is' : 'are'} turned off in your policies. Turn ${off.length === 1 ? 'it' : 'them'} on first.`);
   }
 
   const id = crypto.randomUUID();
   const token = CLIENT_TOKEN_PREFIX + randomBytes(32).toString('base64url');
-  const ttlMs = input.expiresInDays * DAY_MS;
-  const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+  const expiresAt = new Date(Date.now() + input.expiresInDays * DAY_MS).toISOString();
+  db.prepare(`
+    INSERT INTO mcp_client_tokens (id, name, token_hash, token_prefix, user_id, role, expires_at, rotated_from)
+    VALUES (@id, @name, @hash, @prefix, @userId, @role, @expiresAt, @rotatedFrom)
+  `).run({
+    id,
+    name,
+    hash: sha256Hex(token),
+    prefix: token.slice(0, 12),
+    userId: owner.userId,
+    role: owner.role,
+    expiresAt,
+    rotatedFrom: input.rotatedFrom ?? null,
+  });
 
-  db.transaction(() => {
-    db.prepare(`
-      INSERT INTO mcp_client_tokens (id, name, token_hash, token_prefix, user_id, role, expires_at, rotated_from)
-      VALUES (@id, @name, @hash, @prefix, @userId, @role, @expiresAt, @rotatedFrom)
-    `).run({
-      id,
-      name,
-      hash: sha256Hex(token),
-      prefix: token.slice(0, 12),
-      userId: owner.userId,
-      role: owner.role,
-      expiresAt,
-      rotatedFrom: input.rotatedFrom ?? null,
-    });
-    createGrants(db, {
-      tools: tools.map((t) => ({ name: t, schemaDigest: schemaDigest(t) })),
-      userId: owner.userId,
-      role: owner.role,
-      profile: owner.profile,
-      origin: HTTP_MCP_ORIGIN,
-      sessionGeneration: tokenSession(id),
-      ttlMs,
-    });
-  })();
-
-  return { ok: true, token, meta: metaOf(db, getRow(db, id)!) };
+  return { ok: true, token, meta: metaOf(db, getRow(db, id)!, owner.profile) };
 }
 
-/** Mint a token. The plaintext is in the result and nowhere else: keep it out of logs. */
+/**
+ * Mint a token. The plaintext is in the result and nowhere else: keep it out of logs. `tools` is accepted for
+ * compatibility with older clients and ignored: a token uses whatever its owner grants in Agent access.
+ */
 export function mintClientToken(
   db: Database,
   owner: TokenOwner,
-  input: { name: string; tools: string[]; expiresInDays?: number }
+  input: { name: string; tools?: string[]; expiresInDays?: number }
 ): MintResult {
-  return insertToken(db, owner, { ...input, expiresInDays: input.expiresInDays ?? DEFAULT_TOKEN_EXPIRY_DAYS });
+  return insertToken(db, owner, { name: input.name, expiresInDays: input.expiresInDays ?? DEFAULT_TOKEN_EXPIRY_DAYS });
 }
 
 /** A token is visible to its owner and to admins. With auth off every local session sees them all. */
@@ -238,12 +218,12 @@ function isVisible(row: TokenRow, viewer: TokenViewer): boolean {
   return viewer.role === 'admin' || (row.user_id !== null && row.user_id === viewer.userId);
 }
 
-export function listClientTokens(db: Database, viewer: TokenViewer): ClientTokenMeta[] {
+export function listClientTokens(db: Database, viewer: TokenViewer, profile: string): ClientTokenMeta[] {
   const rows = db.prepare('SELECT * FROM mcp_client_tokens ORDER BY created_at DESC, rowid DESC').all() as TokenRow[];
-  return rows.filter((r) => isVisible(r, viewer)).map((r) => metaOf(db, r));
+  return rows.filter((r) => isVisible(r, viewer)).map((r) => metaOf(db, r, profile));
 }
 
-/** Revoke a token and its grants at once. False when it does not exist, is not visible, or is already revoked. */
+/** Revoke a token at once (and any grant rows it carried from before grants were profile-wide). False when it does not exist, is not visible, or is already revoked. */
 export function revokeClientToken(db: Database, id: string, viewer: TokenViewer): boolean {
   const row = getRow(db, id);
   if (!row || row.revoked_at || !isVisible(row, viewer)) return false;
@@ -255,26 +235,17 @@ export function revokeClientToken(db: Database, id: string, viewer: TokenViewer)
 }
 
 /**
- * Mint a replacement with the same name and tools (the mint rules are applied
- * again, against the owner's CURRENT role and the current auth state), then
- * revoke the old token, in one transaction: on a refusal the old token is kept.
- * Null when the token is not visible, revoked or expired, or when the viewer is
- * not its owner: the replacement is attributed to the owner, so an admin who
- * could see it must not be able to obtain a working credential for another
- * user (an admin can still revoke it).
+ * Mint a replacement with the same name, then revoke the old token, in one transaction: on a refusal the old token
+ * is kept. Null when the token is not visible, revoked or expired, or when the viewer is not its owner: the
+ * replacement is attributed to the owner, so an admin who could see it must not be able to obtain a working
+ * credential for another user (an admin can still revoke it).
  */
 export function rotateClientToken(db: Database, id: string, viewer: TokenViewer, profile: string): MintResult | null {
   const row = getRow(db, id);
   if (!row || row.revoked_at || killedBySwitch(row) || !isVisible(row, viewer) || new Date(row.expires_at).getTime() <= Date.now()) return null;
   if (row.user_id !== viewer.userId) return null;
-
-  let role: Role = row.role;
-  if (row.user_id !== null) {
-    const owner = db.prepare('SELECT role, is_active FROM dashboard_users WHERE id = @id').get({ id: row.user_id }) as { role: Role; is_active: number } | undefined;
-    if (!owner || !owner.is_active) return null;
-    role = owner.role;
-  }
-  const tools = listGrantsForSession(db, tokenSession(id)).map((g) => g.tool_name);
+  const role = liveRoleOf(db, row);
+  if (role === null) return null;
   // The replacement lives as long as the original was minted for (nearest allowed lifetime).
   const createdMs = new Date(`${row.created_at.replace(' ', 'T')}${row.created_at.endsWith('Z') ? '' : 'Z'}`).getTime();
   const lifetimeDays = (new Date(row.expires_at).getTime() - createdMs) / DAY_MS;
@@ -282,58 +253,12 @@ export function rotateClientToken(db: Database, id: string, viewer: TokenViewer,
 
   let result: MintResult = failure(400, 'invalid_args', 'rotate failed');
   db.transaction(() => {
-    result = insertToken(db, { userId: row.user_id, role, profile, authEnabled: isAuthEnabled(db) }, { name: row.name, tools, expiresInDays, rotatedFrom: id });
+    result = insertToken(db, { userId: row.user_id, role, profile, authEnabled: isAuthEnabled(db) }, { name: row.name, expiresInDays, rotatedFrom: id });
     if (!result.ok) return;
     db.prepare('UPDATE mcp_client_tokens SET revoked_at = @now WHERE id = @id AND revoked_at IS NULL').run({ id, now: new Date().toISOString() });
     revokeGrantsForSession(db, tokenSession(id));
   })();
   return result;
-}
-
-/**
- * Change which tools a token carries: the grant set is re-issued (same token, same expiry), with
- * the mint rules applied again against the owner's CURRENT role and the current auth state, and a
- * tool the owner has turned Off cannot be added. All or nothing: on a refusal the old set stays.
- * Null when the token is not visible, not the viewer's own (as with rotate, only the owner may
- * change what a credential can do), revoked or expired.
- */
-export type UpdateToolsResult = { ok: true; meta: ClientTokenMeta } | TokenFailure;
-
-export function updateClientTokenTools(db: Database, id: string, viewer: TokenViewer, tools: string[], profile: string): UpdateToolsResult | null {
-  if (!isAgentAccessEnabled()) return failure(403, 'kill_switch', KILL_SWITCH_MESSAGE);
-  const row = getRow(db, id);
-  if (!row || row.revoked_at || killedBySwitch(row) || !isVisible(row, viewer) || new Date(row.expires_at).getTime() <= Date.now()) return null;
-  if (row.user_id !== viewer.userId) return null;
-
-  const wanted = [...new Set(tools)];
-  if (wanted.length === 0) return failure(400, 'invalid_args', 'Choose at least one tool for this token.');
-
-  let role: Role = row.role;
-  if (row.user_id !== null) {
-    const owner = db.prepare('SELECT role, is_active FROM dashboard_users WHERE id = @id').get({ id: row.user_id }) as { role: Role; is_active: number } | undefined;
-    if (!owner || !owner.is_active) return null;
-    role = owner.role;
-  }
-  const refused = checkTokenTools(wanted, { role, authEnabled: isAuthEnabled(db) });
-  if (refused) return refused;
-  const off = wanted.filter((name) => getEffectivePolicy(db, row.user_id, name) === 'off');
-  if (off.length > 0) {
-    return failure(400, 'invalid_args', `${off.map((n) => `"${n}"`).join(', ')} ${off.length === 1 ? 'is' : 'are'} turned off in your policies. Turn ${off.length === 1 ? 'it' : 'them'} on first.`);
-  }
-
-  db.transaction(() => {
-    revokeGrantsForSession(db, tokenSession(id));
-    createGrants(db, {
-      tools: wanted.map((t) => ({ name: t, schemaDigest: schemaDigest(t) })),
-      userId: row.user_id,
-      role: row.role,
-      profile,
-      origin: HTTP_MCP_ORIGIN,
-      sessionGeneration: tokenSession(id),
-      ttlMs: Math.max(1000, new Date(row.expires_at).getTime() - Date.now()),
-    });
-  })();
-  return { ok: true, meta: metaOf(db, getRow(db, id)!) };
 }
 
 export interface ResolvedClientToken {
@@ -342,12 +267,12 @@ export interface ResolvedClientToken {
   /** The owner's role right now (`admin` when the token has no owner). Visibility and role gates use this. */
   liveRole: Role;
   /**
-   * The scope its calls run under: the role the token's grants were minted with (a grant only
-   * validates against that), the owner, the current profile, the fixed client origin and
-   * `tok:<id>`. Demotion is still enforced: `callTool` re-reads the owner's live role for every
-   * admin-only tool, and `liveRole` hides those tools from `tools/list`.
+   * The scope its calls run under: the owner, the owner's live role (the profile's grants only validate against
+   * the role they were made with, so a demoted owner's admin grants stop working), the current profile, the fixed
+   * client origin and `tok:<id>` (the audit identity; it grants nothing).
    */
   scope: RequestScope;
+  /** The owner's live grants usable over /mcp, read at resolve time: a grant made or revoked in Agent access shows on the next request. */
   grants: McpGrant[];
   grantByTool: Map<string, string>;
 }
@@ -364,15 +289,9 @@ export function resolveClientToken(db: Database, bearer: string | null, profile:
   const row = db.prepare('SELECT * FROM mcp_client_tokens WHERE token_hash = @hash').get({ hash: sha256Hex(bearer) }) as TokenRow | undefined;
   if (!row || row.revoked_at || killedBySwitch(row)) return null;
   if (new Date(row.expires_at).getTime() <= Date.now()) return null;
-
-  let liveRole: Role = 'admin';
-  if (row.user_id !== null) {
-    const user = db.prepare('SELECT role, is_active FROM dashboard_users WHERE id = @id').get({ id: row.user_id }) as { role: Role; is_active: number } | undefined;
-    if (!user || !user.is_active) return null;
-    liveRole = user.role;
-  } else if (isAuthEnabled(db)) {
-    return null;
-  }
+  if (row.user_id === null && isAuthEnabled(db)) return null;
+  const liveRole = liveRoleOf(db, row);
+  if (liveRole === null) return null;
 
   const now = Date.now();
   db.prepare('UPDATE mcp_client_tokens SET last_used_at = @now WHERE id = @id AND (last_used_at IS NULL OR last_used_at <= @cutoff)').run({
@@ -381,13 +300,12 @@ export function resolveClientToken(db: Database, bearer: string | null, profile:
     cutoff: new Date(now - TOUCH_INTERVAL_MS).toISOString(),
   });
 
-  const session = tokenSession(row.id);
-  const grants = listGrantsForSession(db, session);
+  const grants = clientUsableGrants(db, { userId: row.user_id, role: liveRole }, profile);
   return {
     id: row.id,
     name: row.name,
     liveRole,
-    scope: { role: row.role, userId: row.user_id, profile, origin: HTTP_MCP_ORIGIN, sessionGeneration: session, tokenId: row.id },
+    scope: { role: liveRole, userId: row.user_id, profile, origin: HTTP_MCP_ORIGIN, sessionGeneration: tokenSession(row.id), tokenId: row.id },
     grants,
     grantByTool: new Map(grants.map((g) => [g.tool_name, g.id])),
   };

@@ -26,7 +26,7 @@ function formatExpiry(iso: string): string {
 }
 
 /**
- * One row per tool: its class, the policy (Off / Ask / Allow), and this tab's grant. A change tool can never be
+ * One row per tool: its class, the policy (Off / Ask / Allow), and its grant (one for every agent). A change tool can never be
  * Allow ("Changes always wait for your approval"); a viewer cannot touch change tools at all.
  */
 export function ToolPolicyTable({
@@ -50,7 +50,7 @@ export function ToolPolicyTable({
         <span>Tool</span>
         <span>Class</span>
         <span>Policy</span>
-        <span>This tab</span>
+        <span>Every agent</span>
         <span className="text-right">Revoke</span>
       </div>
       {rows.map((row) => (
@@ -106,7 +106,7 @@ export function ToolPolicyTable({
                 onClick={() => onGrant(row.name)}
                 className="px-2.5 py-1 rounded text-xs font-medium cursor-pointer border border-border bg-transparent text-text hover:border-green/50 hover:text-green disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:border-border disabled:hover:text-text"
               >
-                Grant to this tab
+                Grant to agents
               </button>
             )}
           </div>

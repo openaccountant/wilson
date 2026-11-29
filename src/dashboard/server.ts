@@ -15,7 +15,7 @@ import {
   apiDemoShowdownSamples, apiDemoShowdownCloud, apiDemoShowdownLocal, apiDemoShowdownBrowserTrace,
   apiUpdateTransaction, apiDeleteTransaction,
   apiTraces, apiTraceStats,
-  apiAccounts, apiNetWorth, apiNetWorthTrend, apiAccountTransactions, apiSpendingByInstitution,
+  apiAccounts, apiCreateAccount, apiNetWorth, apiNetWorthTrend, apiAccountTransactions, apiSpendingByInstitution,
   apiInteractions, apiInteractionDetail, apiRunInteractions,
   apiAnnotateInteraction, apiAnnotationStats,
   apiDailySpending, apiStreak, apiWeeklySummary, apiBudgetCountdown,
@@ -29,8 +29,10 @@ import {
   apiSkills, apiMerchants,
 } from './api.js';
 import { validateMentions, resolveMentionContext } from './mentions.js';
-import { isBadRequest } from './spending-params.js';
-import { HttpError, jsonBody, jsonValue } from './http-errors.js';
+import { isBadRequest, outOfRangeInt } from './spending-params.js';
+import { checkTransactionListParams } from './transactions-query.js';
+import { HttpError, checkBody, jsonBody, jsonValue } from './http-errors.js';
+import { z } from 'zod';
 import { buildHandoffContext, serverReadExecutor } from './local-handoff.js';
 import { apiDemoAutoBookCandidates } from '../demo/auto-book.js';
 import type { EmbedFn } from '../demo/statement-trace.js';
@@ -39,11 +41,12 @@ import { annotateAgentPresent, handleJudgementRoute } from './judgement-routes.j
 import { buildScheduleC, scheduleCToCsv, scheduleCToXlsxBuffer } from '../tools/tax/schedule-c.js';
 import { hasLicense } from '../licensing/license.js';
 import { getCheckoutUrl } from '../licensing/upsell.js';
-import { initChatSession, handleChatMessage, getCategorizeProgress, nextChatModelInfo, serverChatModelInfo } from './chat.js';
+import { initChatSession, handleChatMessage, getCategorizeProgress, nextChatModelId, nextChatModelInfo, serverChatModelInfo } from './chat.js';
+import { CHAT_AGENT_ACCESS_OFF_ANSWER } from './ui/src/lib/agentAccessCopy.js';
 import {
   isAuthEnabled, enableAuth, disableAuth, lanAuthReady, hasActiveAdmin,
   listUsers, getUserCount, deactivateUser, LastAdminError, hashPassword, insertUser, createFirstAdmin,
-  verifyLogin, validateToken, revokeToken, cleanExpiredSessions, canWrite,
+  verifyLogin, validateToken, revokeToken, cleanExpiredSessions, canWrite, mayUseChatSession,
   type DashboardUser,
 } from './auth.js';
 import {
@@ -52,9 +55,9 @@ import {
 import {
   checkHost, checkStateChange, corsHeaders, isAllowedOrigin, isLoopbackBind, isLoopbackPeer, requireBrowserProof,
 } from './origin-gate.js';
-import { getGlobalAgentState } from '../mcp/global-state.js';
+import { getGlobalAgentState, isAgentAccessEnabled } from '../mcp/global-state.js';
 import { handleMcpRoute } from './mcp-routes.js';
-import { isStateChanging, readBodyThenRecheck } from './write-recheck.js';
+import { bodyCapFor, isStateChanging, readBodyThenRecheck } from './write-recheck.js';
 import { handleSyncRoute, syncCorsHeaders } from './sync-routes.js';
 import { handleMcpHttpRequest } from '../mcp/http-server.js';
 import { isAgentPresent, revokeGrantsForUser } from '../mcp/store.js';
@@ -314,6 +317,17 @@ export interface DashboardServerOptions {
 }
 
 /** A request's JSON body, or `null` when it is missing or malformed (the route's schema then answers 400). */
+// Field types of the auth, profile and chat write bodies. A wrong type is a 400 with zod's message before any
+// hash, SQLite bind or chat run sees it (an object username was a bind 500; a number one became user "5").
+const CredentialsBody = z.object({
+  username: z.string().optional(),
+  password: z.string().optional(),
+  role: z.enum(['admin', 'viewer']).optional(),
+});
+const AuthConfigBody = z.object({ auth_enabled: z.boolean().optional() });
+const ProfileSwitchBody = z.object({ name: z.string().optional() });
+const ChatSessionBody = z.object({ sessionId: z.string().nullable().optional(), newSession: z.boolean().optional() });
+
 async function readJsonBody(req: Request): Promise<unknown> {
   try {
     return await req.json();
@@ -541,9 +555,12 @@ export async function startDashboardServer(db: Database, preferredPort?: number,
         // One write-time re-check for every state-changing route (#157): the body is read here, once,
         // before any route sees it, and the request is refused if its authority changed meanwhile.
         // `/mcp` is excluded because it authenticates each call with its own client token and reads its
-        // own body; the public auth routes (status, setup, login) carry no login to re-check.
-        if (isStateChanging(req.method) && path !== MCP_HTTP_PATH && (!authEnabled || hasLogin)) {
-          const refused = await readBodyThenRecheck(req, recheck);
+        // own body; the public auth routes (status, setup, login) carry no login to re-check, but their
+        // body is still read here so the size cap holds for them too. A body over the cap (1 MB of JSON;
+        // statement imports keep Bun's own limit) is a 413 before any route parses it (#197).
+        if (isStateChanging(req.method) && path !== MCP_HTTP_PATH) {
+          const mayRecheck = !authEnabled || hasLogin;
+          const refused = await readBodyThenRecheck(req, mayRecheck ? recheck : () => null, bodyCapFor(path));
           if (refused) return refusal(refused);
         }
 
@@ -650,7 +667,7 @@ export async function startDashboardServer(db: Database, preferredPort?: number,
           if (getUserCount(activeDb) > 0) {
             return Response.json({ error: 'Admin already exists' }, { status: 400, headers });
           }
-          const body = await jsonBody<{ username?: string; password?: string }>(req);
+          const body = checkBody(CredentialsBody, await jsonBody(req));
           if (!body.username || !body.password) {
             return Response.json({ error: 'username and password required' }, { status: 400, headers });
           }
@@ -665,7 +682,7 @@ export async function startDashboardServer(db: Database, preferredPort?: number,
         }
 
         if (path === '/api/auth/login' && req.method === 'POST') {
-          const body = await jsonBody<{ username?: string; password?: string }>(req);
+          const body = checkBody(CredentialsBody, await jsonBody(req));
           if (!body.username || !body.password) {
             return Response.json({ error: 'username and password required' }, { status: 400, headers });
           }
@@ -702,7 +719,7 @@ export async function startDashboardServer(db: Database, preferredPort?: number,
           if (authEnabled && (!currentUser || !canManageUsers(currentUser.role))) {
             return Response.json({ error: 'Forbidden' }, { status: 403, headers });
           }
-          const body = await jsonBody<{ username?: string; password?: string; role?: 'admin' | 'viewer' }>(req);
+          const body = checkBody(CredentialsBody, await jsonBody(req));
           if (!body.username || !body.password) {
             return Response.json({ error: 'username and password required' }, { status: 400, headers });
           }
@@ -742,7 +759,7 @@ export async function startDashboardServer(db: Database, preferredPort?: number,
           if (authEnabled && (!currentUser || !canManageUsers(currentUser.role))) {
             return Response.json({ error: 'Forbidden' }, { status: 403, headers });
           }
-          const body = await jsonBody<{ auth_enabled?: boolean }>(req);
+          const body = checkBody(AuthConfigBody, await jsonBody(req));
           // Auth on with no active admin is a bootstrap hijack (#157): /api/auth/setup stays public
           // while no users exist, so whoever called it first would become admin. The first enable
           // goes through /api/auth/setup, which creates the admin and flips the flag in one
@@ -774,7 +791,7 @@ export async function startDashboardServer(db: Database, preferredPort?: number,
           if (authEnabled && currentUser && !canWrite(currentUser.role)) {
             return Response.json({ error: 'Forbidden' }, { status: 403, headers });
           }
-          const body = await jsonBody<{ name?: string }>(req);
+          const body = checkBody(ProfileSwitchBody, await jsonBody(req));
           if (!body.name) {
             return Response.json({ error: 'name required' }, { status: 400, headers });
           }
@@ -905,6 +922,9 @@ export async function startDashboardServer(db: Database, preferredPort?: number,
           return Response.json(apiBudgetCountdown(activeDb, url.searchParams), { headers });
         }
         if (path === '/api/transactions') {
+          // Mirrored: a numeric param past 2^53 is the same 400 { error } the mirror returns (#197).
+          const outOfRange = checkTransactionListParams(url.searchParams);
+          if (outOfRange) return Response.json({ error: outOfRange.error }, { status: 400, headers });
           return Response.json(apiTransactions(activeDb, url.searchParams), { headers });
         }
         if (path === '/api/transactions/search') {
@@ -919,14 +939,15 @@ export async function startDashboardServer(db: Database, preferredPort?: number,
             if (authEnabled && currentUser && !canWrite(currentUser.role)) {
               return Response.json({ error: 'Forbidden' }, { status: 403, headers });
             }
-            const body = await jsonBody<Record<string, unknown>>(req);
-            return Response.json(await apiUpdateTransaction(activeDb, id, body), { headers });
+            const result = await apiUpdateTransaction(activeDb, id, await jsonBody(req));
+            return Response.json(result, { status: result.success ? 200 : result.status, headers });
           }
           if (req.method === 'DELETE') {
             if (authEnabled && currentUser && !canWrite(currentUser.role)) {
               return Response.json({ error: 'Forbidden' }, { status: 403, headers });
             }
-            return Response.json(apiDeleteTransaction(activeDb, id), { headers });
+            const result = apiDeleteTransaction(activeDb, id);
+            return Response.json(result, { status: result.success ? 200 : result.status, headers });
           }
         }
 
@@ -935,6 +956,9 @@ export async function startDashboardServer(db: Database, preferredPort?: number,
         // read-only); mutations follow the standard admin-only canWrite guard.
 
         if (path === '/api/reviews') {
+          // A limit past 2^53 is refused as LIMIT by SQLite: a 400, not a 500 (#197).
+          const outOfRange = outOfRangeInt(url.searchParams, 'limit');
+          if (outOfRange) return Response.json({ error: outOfRange.error }, { status: 400, headers });
           return Response.json(apiReviewQueue(activeDb, url.searchParams), { headers });
         }
 
@@ -1087,6 +1111,13 @@ export async function startDashboardServer(db: Database, preferredPort?: number,
         if (path === '/api/spending-by-institution') {
           return Response.json(apiSpendingByInstitution(activeDb, url.searchParams), { headers });
         }
+        if (path === '/api/accounts' && req.method === 'POST') {
+          if (authEnabled && currentUser && !canWrite(currentUser.role)) {
+            return Response.json({ error: 'Forbidden' }, { status: 403, headers });
+          }
+          const body = await jsonBody<Record<string, unknown>>(req);
+          return Response.json(apiCreateAccount(activeDb, body), { status: 201, headers });
+        }
         if (path === '/api/accounts') {
           return Response.json(apiAccounts(activeDb), { headers });
         }
@@ -1199,25 +1230,40 @@ export async function startDashboardServer(db: Database, preferredPort?: number,
 
         // ── Chat ────────────────────────────────────────────────────
 
+        // With auth on a chat session is its starter's alone (auth.ts mayUseChatSession): read and append
+        // only your own, so nobody can put words, or a forged assistant answer, into another user's history.
+        const chatUser = authEnabled && currentUser ? currentUser : null;
         if (path === '/api/chat/history') {
-          return Response.json(apiChatHistory(activeDb), { headers });
+          return Response.json(apiChatHistory(activeDb, chatUser), { headers });
+        }
+        if (path === '/api/chat/access') {
+          // Whether Wilson's own Chat may use the user's data (the Agent access switch, all profiles). Holds no data,
+          // so every signed-in role may read it: the Chat tab shows its notice before anything is sent.
+          return Response.json({ agentAccess: isAgentAccessEnabled() }, { headers: { ...headers, 'Cache-Control': 'no-store' } });
         }
         if (path === '/api/chat/progress') {
           return Response.json({ progress: getCategorizeProgress() }, { headers });
         }
         if (path === '/api/chat/sessions') {
-          return Response.json(apiChatSessions(activeDb), { headers });
+          return Response.json(apiChatSessions(activeDb, chatUser), { headers });
         }
         const sessionMatch = path.match(/^\/api\/chat\/sessions\/(.+)$/);
         if (sessionMatch) {
+          if (chatUser && !mayUseChatSession(activeDb, sessionMatch[1], chatUser)) {
+            return Response.json({ error: 'Forbidden' }, { status: 403, headers });
+          }
           return Response.json(apiChatSessionHistory(activeDb, sessionMatch[1]), { headers });
         }
 
         if (path === '/api/chat' && req.method === 'POST') {
-          const body = await jsonBody<{ query?: string; sessionId?: string; mentions?: unknown; localHandoff?: unknown }>(req);
+          const body = await jsonBody<{ query?: string; sessionId?: string; newSession?: boolean; mentions?: unknown; localHandoff?: unknown }>(req);
           // The body was read and auth re-checked centrally (readBodyThenRecheck).
           if (!body.query) {
             return Response.json({ error: 'query is required' }, { status: 400, headers });
+          }
+          checkBody(ChatSessionBody, body);
+          if (body.sessionId && chatUser && (typeof body.sessionId !== 'string' || !mayUseChatSession(activeDb, body.sessionId, chatUser))) {
+            return Response.json({ error: 'Forbidden' }, { status: 403, headers });
           }
           // Recorded verbatim in the interaction store and later normalised by training/judge reads: bound it here.
           if (typeof body.query !== 'string' || body.query.length > MAX_CHAT_QUERY_CHARS) {
@@ -1229,14 +1275,17 @@ export async function startDashboardServer(db: Database, preferredPort?: number,
           if (!mentions.ok) {
             return Response.json({ error: mentions.error }, { status: 400, headers });
           }
-          const contextBlock = resolveMentionContext(activeDb, mentions.mentions);
+          // Agent access off: nothing is read for the turn (no mention rows, no handoff steps re-run); handleChatMessage
+          // answers it with the access-off reply, or runs a local help command.
+          const accessOn = isAgentAccessEnabled();
+          const contextBlock = accessOn ? resolveMentionContext(activeDb, mentions.mentions) : '';
           // On-device subagent handoff (advisory): validated, its steps re-run
           // on this DB, rendered as a framed untrusted block after the mention
           // block. Invalid or oversized payloads render '' and never fail the chat.
           // Honoured only while subagent.enabled is on: with the flag off the field
           // is not even parsed, so a forged handoff cannot inject a block or make the
           // server run tools on a path the feature does not expose.
-          const handoffBlock = apiLocalChatConfig().subagent.enabled
+          const handoffBlock = accessOn && apiLocalChatConfig().subagent.enabled
             ? await buildHandoffContext(body.localHandoff, { exec: serverReadExecutor(activeDb), db: activeDb })
             : '';
           // The handoff build awaited: ask the whole question again (same profile, same live login, auth
@@ -1249,6 +1298,7 @@ export async function startDashboardServer(db: Database, preferredPort?: number,
           const result = await handleChatMessage(body.query, body.sessionId, (contextBlock + handoffBlock) || undefined, {
             user: authEnabled && currentUser ? { id: currentUser.id, role: currentUser.role } : null,
             db: activeDb,
+            newSession: body.newSession === true,
           });
           if (result.stale) return profileChanged();
           // One chat run at a time (chat.ts activeChatRun): a concurrent
@@ -1266,7 +1316,17 @@ export async function startDashboardServer(db: Database, preferredPort?: number,
         if (path === '/api/config/local-chat') {
           // serverModelLocal: while the in-tab model downloads, the browser lets the server answer only when the
           // model its next turn would use runs on this machine; otherwise the turn waits for the in-tab model.
-          return Response.json({ ...apiLocalChatConfig(), serverModelLocal: nextChatModelInfo().serverModelLocal }, { headers });
+          // serverModel: named in the Chat opt-in ("until then, questions go to <model>").
+          // agentAccess: the in-tab model reads the user's data too, so with the Agent access switch off it does not run.
+          return Response.json(
+            {
+              ...apiLocalChatConfig(),
+              serverModelLocal: nextChatModelInfo().serverModelLocal,
+              serverModel: nextChatModelId(),
+              agentAccess: isAgentAccessEnabled(),
+            },
+            { headers },
+          );
         }
 
         // ── Models panel (Settings) ─────────────────────────────────
@@ -1291,9 +1351,14 @@ export async function startDashboardServer(db: Database, preferredPort?: number,
 
         if (path === '/api/chat/local' && req.method === 'POST') {
           const body = await jsonBody<{ query?: string; answer?: string; sessionId?: string }>(req);
-          const result = apiRecordLocalChatMessage(activeDb, body);
+          // An in-tab answer is Wilson's Chat using the user's data: with Agent access off it is not accepted, so the
+          // browser drops it and the turn gets the server's access-off reply instead.
+          if (!isAgentAccessEnabled()) {
+            return Response.json({ error: CHAT_AGENT_ACCESS_OFF_ANSWER, code: 'kill_switch' }, { status: 403, headers });
+          }
+          const result = apiRecordLocalChatMessage(activeDb, body, chatUser);
           if ('error' in result) {
-            return Response.json(result, { status: 400, headers });
+            return Response.json({ error: result.error }, { status: result.forbidden ? 403 : 400, headers });
           }
           return Response.json(result, { headers });
         }

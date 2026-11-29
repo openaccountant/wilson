@@ -1,3 +1,4 @@
+// @invariant NN-03
 import { describe, expect, test, afterEach } from 'bun:test';
 import { createTestDb, seedTestData } from './helpers.js';
 import { bfetch, count, firstTxnId, grantTools, makeUser, testScope } from './mcp-helpers.js';
@@ -284,6 +285,14 @@ describe('requestedBy (server-derived)', () => {
     const chat = { ...baseOp, source: 'chat', session_generation: 'dashboard-chat' } as unknown as McpOperation;
     expect(toOperationView(mcp, { sessionGeneration: 'x' }).requestedBy.kind).toBe('external_client');
     expect(toOperationView(chat, { sessionGeneration: 'dashboard-chat' }).requestedBy.kind).toBe('chat');
+  });
+
+  test('a chat operation\'s card gets its arguments; other sources do not (they show summary and before/after)', () => {
+    const args = JSON.stringify({ category: 'Dining', monthlyLimit: 300 });
+    const chat = { ...baseOp, source: 'chat', args_json: args, session_generation: 'dashboard-chat' } as unknown as McpOperation;
+    const tab = { ...baseOp, source: 'webmcp', args_json: args, session_generation: 'x' } as unknown as McpOperation;
+    expect(toOperationView(chat, { sessionGeneration: null }).args_json).toBe(args);
+    expect(toOperationView(tab, { sessionGeneration: 'x' }).args_json).toBeNull();
   });
 
   test('the view never carries the session id or grant id', () => {

@@ -18,7 +18,7 @@ import {
   pickGrant,
   phaseFor,
 } from './auto-book';
-import { WILSON_MCP_SESSION_KEY, WILSON_OPEN_AGENT_PANEL_EVENT } from '@webmcp-session';
+import { agentSessionId, WILSON_OPEN_AGENT_PANEL_EVENT } from '@webmcp-session';
 
 /**
  * The statement-to-dashboard agent trace: drop a bank statement and watch
@@ -163,17 +163,9 @@ function httpStatusFrom(err: unknown): number | null {
   return m ? Number(m[1]) : null;
 }
 
-/**
- * Per-tab agent-session id — same create-if-absent rule as the bridge reads
- * (sessionStorage is per-tab, so two tabs never share grants).
- */
+/** The browser's agent-session id, shared with the bridge and every other Wilson tab. */
 function ensureSessionGeneration(): string {
-  let id = sessionStorage.getItem(WILSON_MCP_SESSION_KEY);
-  if (!id) {
-    id = crypto.randomUUID();
-    sessionStorage.setItem(WILSON_MCP_SESSION_KEY, id);
-  }
-  return id;
+  return agentSessionId();
 }
 
 export function AgentTraceSection() {
@@ -851,7 +843,7 @@ export function AgentTraceSection() {
                 Open Agent access
               </button>
               <div className="text-xs text-text-muted">
-                Default is zero tools exposed. Granting shows exactly which tools this tab's agent session has, and
+                Default is zero tools exposed. Granting shows exactly which tools this browser's agent session has, and
                 you can revoke at any time — every booking still waits for the confirmation card.
               </div>
             </div>

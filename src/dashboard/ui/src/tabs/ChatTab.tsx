@@ -15,7 +15,7 @@ import {
 import { api, authedFetch, getBaseUrl } from '@/api';
 import { readAuthToken } from '@/lib/authSession';
 import { parseTaxExportArgs } from '@/lib/taxExport';
-import type { BudgetVsActualRow, ChatHistoryRow, ChatResponse, ChatSessionRow } from '@/types';
+import type { BudgetVsActualRow, ChatHistoryRow, ChatResponse, ChatSessionRow, ModelsPanel } from '@/types';
 import { moneyWhole, parseDbTimestamp } from '@/format';
 import { ChatMarkdown, LocalChatMarkdown } from '@/lib/chatMarkdown';
 import { buildChatRequest, hasHandoffPayload } from '@/lib/chat-request';
@@ -23,6 +23,7 @@ import { syncMirror } from '@/store/mirror-client';
 import type { PriorLocalTurn } from '@/hybrid/worker-protocol';
 import { deriveChatProvenance, isLocalProvenance, linksRenderAsText, localUnavailableNotice, provenanceBadge, replyProvenance } from '@/hybrid/core';
 import { inTabStatusLine } from '@/hybrid/load-progress';
+import { IN_TAB_ON_LABEL, IN_TAB_TURN_OFF, inTabOptInCopy } from '@/hybrid/consent';
 import type { ChatProvenance, HybridResult, ServerModelInfo } from '@/hybrid/core';
 import { Typeahead, type TypeaheadItem } from '@/components/Typeahead';
 import { ComposerBackdrop, MentionIcon } from '@/components/ComposerBackdrop';
@@ -30,10 +31,12 @@ import { ImportStatementDialog, type ImportResponse } from '@/components/ImportS
 import { ChatApprovalCard } from '@/components/ChatApprovalCard';
 import { usePendingChatApproval } from '@/hooks/usePendingChatApproval';
 import { useCategorizeProgress } from '@/hooks/useCategorizeProgress';
+import { useChatAgentAccess } from '@/hooks/useChatAgentAccess';
+import { CHAT_AGENT_ACCESS_LINK, CHAT_AGENT_ACCESS_OFF_ANSWER, CHAT_AGENT_ACCESS_OFF_NOTICE } from '@/lib/agentAccessCopy';
 import { categorizeProgressLabel, isCategorizeQuery } from '@/lib/categorizeProgress';
 import { navigateToTab, navigateUrl, readUrlState, reloadForProfileSwitch, useUrlState } from '@/hooks/useUrlState';
 import { withSession } from '@/lib/urlState';
-import { MODELS_SETTINGS_LABEL, pointsToModelSettings } from '@/lib/modelSetup';
+import { chatModelNotice, MODELS_SETTINGS_LABEL, pointsToModelSettings } from '@/lib/modelSetup';
 import { adoptSession, reconcileUrlSession } from '@/lib/chatSessionSync';
 import {
   applySelection,
@@ -67,6 +70,11 @@ import {
   type ChatCommand,
 } from '@/lib/chatCommands';
 
+/** In-tab model row heights (no layout shift when the opt-in or the status line fills it): opt-in = 3 text lines +
+ * the buttons at 360px (measured: 82px), the buttons' row beside 1-2 lines wider; opted in = the status line, 2 lines at 360px. */
+const IN_TAB_ROW_OPTIN_MIN_H = 'min-h-[5.25rem] sm:min-h-8';
+const IN_TAB_ROW_ON_MIN_H = 'min-h-8 sm:min-h-6';
+
 interface DisplayMessage {
   /** Stable React key (index keys re-mount bubbles when history shifts). */
   id: number;
@@ -95,6 +103,18 @@ interface DisplayMessage {
   mentionLabels?: string[];
   /** Mentions sent with this (user) message — restored by ArrowUp recall. */
   mentions?: MentionEntry[];
+}
+
+/** Settings → Agent access: switch to Settings, then bring the Agent access section into view once it renders. */
+function openAgentAccessSettings() {
+  navigateToTab('settings');
+  let tries = 0;
+  const reveal = () => {
+    const el = document.querySelector('[data-testid="agent-access-center"]');
+    if (el) el.scrollIntoView({ block: 'start' });
+    else if (++tries < 40) requestAnimationFrame(reveal);
+  };
+  requestAnimationFrame(reveal);
 }
 
 /** Option item for the composer popover (commands, mentions, arg values). */
@@ -199,6 +219,13 @@ export function ChatTab() {
   // First use downloads the in-tab model in the background; turns go to the server meanwhile only when its model is
   // local, and otherwise wait for it (the line says which).
   const inTabStatus = inTabStatusLine(hybrid.modelStatus);
+  // NN-01: the in-tab model downloads from huggingface.co only after this opt-in (hybrid/consent.ts).
+  const consent = hybrid.consent;
+  // Say before the first question when the server's chat model can't run, instead of failing it (first-timer, 2026-10-25).
+  const { data: modelsPanel } = useApi<ModelsPanel>('/api/models');
+  const modelNotice = chatModelNotice(modelsPanel);
+  const chatReady = modelsPanel ? modelNotice === null : null;
+  const optInCopy = inTabOptInCopy(consent.downloadSize, consent.serverModel, chatReady);
   // Turns answered on-device in this chat, so a later server handoff can close the history gap.
   const priorLocalTurnsRef = useRef<PriorLocalTurn[]>([]);
   const { sources, loaded: sourcesLoaded, ensureLoaded } = useMentionSources();
@@ -207,6 +234,9 @@ export function ChatTab() {
   const approval = usePendingChatApproval(sending && serverInFlight);
   // /categorize runs for minutes on a local model; show the server's batch progress meanwhile.
   const categorizeProgress = useCategorizeProgress(sending && serverInFlight && categorizing);
+  // The Agent access switch covers this Chat too: off, no turn may use the user's data (the server enforces it).
+  const access = useChatAgentAccess();
+  const accessOff = access.agentAccess === false;
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -660,7 +690,8 @@ export function ChatTab() {
     const sentMentions = pruneMentions(query, mentions);
     // Commands and mentions need tools/ids → straight to the server agent;
     // the raw slash text is expanded server-side (src/dashboard/chat-commands.ts).
-    const needsServer = query.startsWith('/') || sentMentions.length > 0;
+    // With Agent access off the in-tab model is not tried either: the server answers that access is off.
+    const needsServer = query.startsWith('/') || sentMentions.length > 0 || accessOff;
 
     setMessages((prev) => [
       ...prev,
@@ -755,6 +786,8 @@ export function ChatTab() {
           body: JSON.stringify(request),
         });
 
+        if (res.agentAccessOff) access.setOff();
+        else access.refresh();
         setSessionId(res.sessionId);
         if (res.sessionId) {
           setActive(res.sessionId);
@@ -865,9 +898,9 @@ export function ChatTab() {
       : `${ta.items.length} ${noun}${ta.items.length === 1 ? '' : 's'}`;
 
   return (
-    <div className="flex-1 flex overflow-hidden">
-      {/* Session sidebar */}
-      <div className="w-60 shrink-0 border-r border-border bg-surface-raised flex flex-col overflow-hidden">
+    <div className="flex-1 flex flex-col md:flex-row overflow-hidden min-h-0">
+      {/* Session sidebar: a short strip above the chat on phones, a column beside it from md up */}
+      <div className="w-full md:w-60 max-h-36 md:max-h-none shrink-0 border-b md:border-b-0 md:border-r border-border bg-surface-raised flex flex-col overflow-hidden">
         <div className="p-3 border-b border-border">
           <button
             onClick={handleNewChat}
@@ -901,12 +934,25 @@ export function ChatTab() {
       </div>
 
       {/* Main chat area */}
-      <div className="flex-1 flex flex-col overflow-hidden">
+      <div className="flex-1 flex flex-col overflow-hidden min-h-0 min-w-0">
         {/* Messages area */}
         <div className="flex-1 overflow-y-auto p-4 space-y-3">
           {messages.length === 0 && (
             <div className="flex flex-col items-center justify-center h-full gap-1.5 text-text-muted text-sm">
-              <span>No messages yet. Ask Wilson anything about your finances.</span>
+              {modelNotice && !accessOff ? (
+                <div className="max-w-md text-center space-y-2" data-testid="chat-model-notice">
+                  <p className="text-text">{modelNotice}</p>
+                  <button
+                    type="button"
+                    onClick={() => navigateToTab('settings')}
+                    className="text-xs px-2 py-1 rounded border border-green-700/50 text-green hover:bg-green-900/30"
+                  >
+                    Open {MODELS_SETTINGS_LABEL}
+                  </button>
+                </div>
+              ) : (
+                <span>No messages yet. Ask Wilson anything about your finances.</span>
+              )}
               <span className="text-xs">
                 Type <kbd className="font-mono text-green">/</kbd> for commands or{' '}
                 <kbd className="font-mono text-green">@</kbd> to reference an account, category or merchant.
@@ -955,6 +1001,15 @@ export function ChatTab() {
                         </span>
                       ))}
                     </div>
+                  )}
+                  {msg.role === 'assistant' && msg.content === CHAT_AGENT_ACCESS_OFF_ANSWER && (
+                    <button
+                      type="button"
+                      onClick={openAgentAccessSettings}
+                      className="mt-2 text-xs px-2 py-1 min-h-6 rounded border border-green-700/50 text-green hover:bg-green-900/30"
+                    >
+                      {CHAT_AGENT_ACCESS_LINK}
+                    </button>
                   )}
                   {pointsToModelSettings(msg.content) && (
                     // The missing-model error's fix is a setting: take the user there (#182).
@@ -1027,7 +1082,69 @@ export function ChatTab() {
             emptyText={sourcesLoaded ? undefined : 'Loading…'}
             status={status}
           />
-          {inTabStatus && <div className="mb-2 text-xs text-text-muted">{inTabStatus}</div>}
+          {accessOff && (
+            /* Shown before anything is sent (NN-09): with the switch off, questions get the access-off reply. */
+            <div
+              role="status"
+              data-testid="chat-agent-access-off"
+              className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded border border-red/50 bg-red/10 px-3 py-2 text-xs leading-4 text-text-secondary"
+            >
+              <p className="min-w-0 flex-1 basis-56 break-words">{CHAT_AGENT_ACCESS_OFF_NOTICE}</p>
+              <button
+                type="button"
+                onClick={openAgentAccessSettings}
+                className="shrink-0 inline-flex items-center min-h-6 px-1 text-green underline hover:text-text"
+              >
+                {CHAT_AGENT_ACCESS_LINK}
+              </button>
+            </div>
+          )}
+          {/* Agent access off: no in-tab model offer either; a download (NN-01) for a Chat that can't use data is pointless. */}
+          {!accessOff && consent.reserve && !(consent.offered && !consent.optedIn && consent.dismissed) ? (
+            /* In-tab model row. Its space is held from first paint on a WebGPU browser (min-h fits the opt-in at
+               360px and wider), and the status line replaces it in place once opted in. */
+            <div
+              className={`mb-2 text-xs leading-4 text-text-muted ${
+                consent.offered && consent.optedIn ? IN_TAB_ROW_ON_MIN_H : IN_TAB_ROW_OPTIN_MIN_H
+              }`}
+              data-testid="in-tab-consent"
+            >
+              {!consent.offered ? null : consent.optedIn ? (
+                <div className="flex items-center gap-2">
+                  <span className="min-w-0 flex-1">{inTabStatus ?? IN_TAB_ON_LABEL}</span>
+                  <button
+                    type="button"
+                    onClick={consent.optOut}
+                    className="shrink-0 inline-flex items-center min-h-6 px-1 underline hover:text-text"
+                  >
+                    {IN_TAB_TURN_OFF}
+                  </button>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-3">
+                  <p className="min-w-0 flex-1">{optInCopy.text}</p>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={consent.optIn}
+                      className="inline-flex items-center min-h-7 px-2.5 rounded border border-green-700 text-green font-medium hover:bg-green-700 hover:text-white transition-colors"
+                    >
+                      {optInCopy.accept}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={consent.dismiss}
+                      className="inline-flex items-center min-h-7 px-2 hover:text-text underline"
+                    >
+                      {optInCopy.dismiss}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            inTabStatus && <div className="mb-2 text-xs text-text-muted">{inTabStatus}</div>
+          )}
           <div ref={composerRowRef} className="flex gap-2 items-end">
             <div className="relative flex-1 min-w-0 bg-surface rounded-lg">
               <ComposerBackdrop

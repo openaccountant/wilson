@@ -53,7 +53,7 @@ describe('WebMCP bridge acceptance matrix', () => {
     expect(res.body.tools).toEqual([]);
   });
 
-  test('two tabs get independent grants (different sessionGeneration)', async () => {
+  test('two browsers share one grant list (grants are profile-wide, not per sessionGeneration)', async () => {
     const { base } = await start();
     await j(base, '/api/mcp/grants', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -63,7 +63,7 @@ describe('WebMCP bridge acceptance matrix', () => {
     const tabATools = await j(base, '/api/mcp/tools?sessionGeneration=cccccccc-cccc-4ccc-8ccc-cccccccccccc');
     const tabBTools = await j(base, '/api/mcp/tools?sessionGeneration=dddddddd-dddd-4ddd-8ddd-dddddddddddd');
     expect(tabATools.body.tools.map((t: any) => t.name)).toEqual(['search_transactions']);
-    expect(tabBTools.body.tools).toEqual([]);
+    expect(tabBTools.body.tools.map((t: any) => t.name)).toEqual(['search_transactions']);
   });
 
   test('viewer role is blocked from granting a mutating tool', async () => {
@@ -357,7 +357,8 @@ describe('grant and operation ownership', () => {
     expect(del.status).toBe(404);
     expect(del.body.error.code).toBe('not_found');
     const still = await j(base, '/api/mcp/grants', { headers: { ...adminAuth, [SESSION_HEADER]: session } });
-    expect(still.body.grants).toHaveLength(1);
+    // get_operation_result comes along with a write tool (auth is on), for outside clients.
+    expect(still.body.grants.map((g: any) => g.tool_name).sort()).toEqual(['get_operation_result', 'update_transaction']);
     // The owner can.
     const ownDel = await j(base, `/api/mcp/grants/${grants.update_transaction}`, { method: 'DELETE', headers: { ...adminAuth, [SESSION_HEADER]: session } });
     expect(ownDel.status).toBe(200);
@@ -502,13 +503,16 @@ describe('POST /api/mcp/call', () => {
     expect((await post(base, '/api/mcp/call', body, { [SESSION_HEADER]: session })).status).toBe(200);
   });
 
-  test('another tab cannot use this tab\'s grant', async () => {
+  test('another tab or browser can use this grant (grants are profile-wide); another user cannot', async () => {
     const { base } = await start();
     const session = crypto.randomUUID();
     const grants = await grantVia(base, session, ['search_transactions']);
     const res = await post(base, '/api/mcp/call', { grantId: grants.search_transactions, tool: 'search_transactions', args: { query: 'x' } }, { [SESSION_HEADER]: crypto.randomUUID() });
-    expect(res.status).toBe(403);
-    expect(res.body.error.code).toBe('grant_invalid');
+    expect(res.status).toBe(200);
+    // A grant id for a different tool is still refused.
+    const wrongTool = await post(base, '/api/mcp/call', { grantId: grants.search_transactions, tool: 'get_cash_forecast', args: {} }, { [SESSION_HEADER]: crypto.randomUUID() });
+    expect(wrongTool.status).toBe(403);
+    expect(wrongTool.body.error.code).toBe('grant_invalid');
   });
 
   test('the deprecated sessionGeneration parameter still works and says so', async () => {
@@ -806,11 +810,11 @@ describe('P1 user control', () => {
     expect(JSON.stringify(state.body)).not.toContain('session_generation');
   });
 
-  test('another tab sees the same pending approvals but not this tab\'s grants', async () => {
+  test('another tab sees the same pending approvals and the same grants', async () => {
     const { base } = await start();
     await prepared(base);
     const other = await j(base, '/api/mcp/state', { headers: { 'X-Wilson-Agent-Session': 'a2a2a2a2-a2a2-4a2a-8a2a-a2a2a2a2a2a2' } });
-    expect(other.body.tools.every((t: any) => t.grant === null)).toBe(true);
+    expect(other.body.tools.some((t: any) => t.grant !== null)).toBe(true);
     expect(other.body.pending[0].requestedBy.kind).toBe('another_tab');
   });
 

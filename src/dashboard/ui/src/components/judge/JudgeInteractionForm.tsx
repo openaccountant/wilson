@@ -37,6 +37,11 @@ export function JudgeInteractionForm({ interactionId, onSettled }: { interaction
     // The agent's call ended (approved, rejected, expired...): the queue and the stats may have changed. Refresh once the
     // agent has its answer, never mid-call.
     onSettled,
+    // A call from another tab (the bridge's stand-in) can only judge the interaction this form shows, like a fill could.
+    checkStandInArgs: (args) =>
+      args.interaction_id === interactionId
+        ? undefined
+        : { error: { code: 'invalid_args', message: `The judgement form shows interaction #${interactionId}. Open the one to judge with open_interaction first.` } },
   });
 
   // A person's edit is ignored while the agent's values are shown (the controlled field snaps back to them).

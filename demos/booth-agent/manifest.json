@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "Wilson booth agent (demo)",
+  "description": "A local model that can call only the WebMCP tools the Wilson tab has granted. Demo code: it has no click, type, navigate or screenshot tools.",
+  "version": "0.1.0",
+  "minimum_chrome_version": "154",
+  "permissions": ["sidePanel", "scripting", "tabs", "storage"],
+  "host_permissions": ["http://localhost/*", "http://127.0.0.1/*"],
+  "optional_host_permissions": ["https://api.anthropic.com/*", "https://api.openai.com/*"],
+  "action": { "default_title": "Open the booth agent" },
+  "background": { "service_worker": "sw.js", "type": "module" },
+  "side_panel": { "default_path": "sidepanel.html" }
+}
