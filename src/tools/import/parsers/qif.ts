@@ -1,12 +1,17 @@
 import type { ParsedTransaction } from './chase.js';
 import { FREEFORM_TO_PFC } from '../../../categories/pfc-taxonomy.js';
 import type { PfcDetailed } from '../../../categories/pfc-taxonomy.js';
-import { parseAmount } from './amount.js';
+import { parseAmount, resolveDecimalSeparator } from './amount.js';
+import { parseNumericDate, resolveDateOrder, type DateOrder } from './date.js';
+import { unreadableAmounts, type ImportParseOptions, type ParseReport } from './report.js';
 
 /**
  * Parse a QIF date string into YYYY-MM-DD format.
  *
- * Supported formats:
+ * `order` is the file's day/month order (see `resolveDateOrder`); the forms
+ * below are shown month-first, as US Quicken writes them. Non-US Quicken
+ * writes the same forms day-first, and may separate with dots (4.3.2026).
+ *
  *   M/D'YY   -> 20YY-0M-0D
  *   M-D'YY   -> 20YY-0M-0D
  *   M/D/YYYY -> YYYY-0M-0D
@@ -15,35 +20,19 @@ import { parseAmount } from './amount.js';
  *   M/D/YY   -> 20YY below 50, else 19YY (Quicken writes pre-2000 years this way)
  *   " 1/ 5'26" -> Quicken's space-padded digits are ignored
  */
-export function parseQifDate(dateStr: string): string {
-  // Quicken pads single digits with spaces (" 1/ 5'26").
-  const compact = dateStr.replace(/\s+/g, '');
+export function parseQifDate(dateStr: string, order: DateOrder = 'mdy'): string {
+  return parseNumericDate(plainQifDate(dateStr), order) ?? dateStr.trim();
+}
 
-  // Handle apostrophe year format: M/D'YY or M-D'YY
-  // Quicken writes 2000-2009 as a single padded digit (" 3/ 1' 8").
-  const apostropheMatch = compact.match(/^(\d{1,2})[/\-](\d{1,2})'(\d{1,2})$/);
-  if (apostropheMatch) {
-    const [, month, day, year] = apostropheMatch;
-    return `20${year.padStart(2, '0')}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
-  }
-
-  // Handle full year format: M/D/YYYY or M-D-YYYY
-  const fullMatch = compact.match(/^(\d{1,2})[/\-](\d{1,2})[/\-](\d{4})$/);
-  if (fullMatch) {
-    const [, month, day, year] = fullMatch;
-    return `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
-  }
-
-  // Two-digit slash year: Quicken uses this for 19YY, other tools for 20YY.
-  // Pivot at 50 so both read sensibly.
-  const shortMatch = compact.match(/^(\d{1,2})[/\-](\d{1,2})[/\-](\d{2})$/);
-  if (shortMatch) {
-    const [, month, day, year] = shortMatch;
-    const century = Number(year) < 50 ? '20' : '19';
-    return `${century}${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
-  }
-
-  return dateStr.trim();
+/**
+ * Rewrite Quicken's date quirks into a plain numeric date: padding spaces are
+ * dropped (" 1/ 5'26") and the apostrophe year — always 2000-2099, written as
+ * one padded digit for 2000-2009 (" 3/ 1' 8") — becomes a four-digit year.
+ */
+function plainQifDate(dateStr: string): string {
+  return dateStr
+    .replace(/\s+/g, '')
+    .replace(/^(\d{1,2}[./-]\d{1,2})'(\d{1,2})$/, (_, dayMonth: string, year: string) => `${dayMonth}/20${year.padStart(2, '0')}`);
 }
 
 /**
@@ -142,8 +131,18 @@ interface QifRecord {
  *   L — Category      M — Memo          N — Check number
  *   C — Cleared status
  *   S — Split category   E — Split memo   $ — Split amount
+ *
+ * Day/month order and decimal separator are decided once for the whole file
+ * from every transaction record (non-US Quicken writes day-first dates and
+ * decimal commas), or taken from `options`. Contradictory records throw. Use
+ * `parseQifDetailed` to get the warnings raised when the file is ambiguous.
  */
-export function parseQif(content: string): ParsedTransaction[] {
+export function parseQif(content: string, options: ImportParseOptions = {}): ParsedTransaction[] {
+  return parseQifDetailed(content, options).transactions;
+}
+
+/** `parseQif` plus its warnings and the format the file was read with. */
+export function parseQifDetailed(content: string, options: ImportParseOptions = {}): ParseReport {
   const lines = content.split(/\r\n?|\n/);
   const transactions: ParsedTransaction[] = [];
 
@@ -168,6 +167,11 @@ export function parseQif(content: string): ParsedTransaction[] {
     return n === 0 ? base : `${base}~${n}`;
   }
 
+  // Transaction records in file order, each with the account it belongs to. They
+  // are turned into transactions only after the whole file has been read, when
+  // its date order and number format are known.
+  const records: Array<{ record: QifRecord; accountName: string | undefined }> = [];
+
   let current: QifRecord | null = null;
   let currentSplit: { category?: string; memo?: string; amount?: string } | null = null;
 
@@ -190,8 +194,15 @@ export function parseQif(content: string): ParsedTransaction[] {
       return;
     }
     if (!record.date || !TRANSACTION_SECTIONS.has(section)) return;
+    records.push({ record, accountName });
+  }
 
-    const date = parseQifDate(record.date);
+  let dateOrder: DateOrder = 'mdy';
+  let toAmount: (raw: string) => number = parseAmount;
+  const unreadable = unreadableAmounts();
+
+  function emit(record: QifRecord & { date: string }, accountName: string | undefined) {
+    const date = parseQifDate(record.date, dateOrder);
     const payee = record.payee?.trim();
     const memo = record.memo?.trim();
     const description = payee ?? memo ?? 'Unknown';
@@ -212,7 +223,11 @@ export function parseQif(content: string): ParsedTransaction[] {
       // Split transaction: create one ParsedTransaction per split
       for (const split of record.splits) {
         const splitCategory = split.category?.trim() ?? category;
-        const splitAmount = split.amount ? parseAmount(split.amount) : 0;
+        const splitAmount = split.amount ? toAmount(split.amount) : 0;
+        if (isNaN(splitAmount)) {
+          unreadable.add(split.amount!);
+          continue;
+        }
         const pfcCode = categoryToPfc(splitCategory, splitAmount);
         const splitMemo = split.memo?.trim();
 
@@ -231,7 +246,11 @@ export function parseQif(content: string): ParsedTransaction[] {
       }
     } else {
       // Regular (non-split) transaction
-      const amount = record.amount ? parseAmount(record.amount) : 0;
+      const amount = record.amount ? toAmount(record.amount) : 0;
+      if (isNaN(amount)) {
+        unreadable.add(record.amount!);
+        return;
+      }
       const pfcCode = categoryToPfc(category, amount);
 
       transactions.push({
@@ -325,7 +344,32 @@ export function parseQif(content: string): ParsedTransaction[] {
   // Flush any trailing record (no final ^)
   flushRecord();
 
-  return transactions;
+  const number = resolveDecimalSeparator(
+    records.flatMap(({ record }) => [record.amount ?? '', ...record.splits.map((s) => s.amount ?? '')]),
+    { override: options.decimal },
+  );
+  const dates = resolveDateOrder(
+    records.map(({ record }) => plainQifDate(record.date ?? '')),
+    { override: options.dateOrder },
+  );
+  dateOrder = dates.order;
+  toAmount = (raw) => parseAmount(raw, number.decimal);
+  for (const { record, accountName } of records) {
+    emit(record as QifRecord & { date: string }, accountName);
+  }
+
+  const warnings = [...number.warnings, ...dates.warnings];
+  unreadable.flush(warnings);
+  return {
+    transactions,
+    warnings,
+    detected: {
+      decimal: number.decimal,
+      decimalSource: number.source,
+      dateOrder: dates.order,
+      dateOrderSource: dates.source,
+    },
+  };
 }
 
 /**

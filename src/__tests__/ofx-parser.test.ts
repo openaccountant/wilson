@@ -1,5 +1,5 @@
 import { describe, test, expect } from 'bun:test';
-import { parseOfx, parseOfxDate, isOfxContent } from '../tools/import/parsers/ofx.js';
+import { parseOfx, parseOfxDate, isOfxContent, parseOfxDetailed } from '../tools/import/parsers/ofx.js';
 
 const OFX_1X_SGML = `OFXHEADER:100
 DATA:OFXSGML
@@ -266,6 +266,36 @@ describe('OFX Parser', () => {
       expect(txns).toHaveLength(1);
       expect(txns[0].date).toBe('2026-02-20');
       expect(txns[0].authorized_date).toBe('2026-02-19');
+    });
+  });
+
+  describe('decimal comma (some European banks)', () => {
+    const ofx = (...amounts: string[]) =>
+      `OFXHEADER:100\n<OFX><BANKTRANLIST>\n` +
+      amounts
+        .map((a, i) => `<STMTTRN>\n<TRNTYPE>DEBIT\n<DTPOSTED>2026040${i + 1}\n<TRNAMT>${a}\n<FITID>F${i}\n<NAME>Shop ${i}\n</STMTTRN>`)
+        .join('\n') +
+      `\n</BANKTRANLIST></OFX>`;
+
+    test('TRNAMT with a decimal comma', () => {
+      const { transactions, warnings, detected } = parseOfxDetailed(ofx('-12,50', '-1234,56', '100'));
+      expect(transactions.map((t) => t.amount)).toEqual([-12.5, -1234.56, 100]);
+      expect(warnings).toEqual([]);
+      expect(detected).toEqual({ decimal: ',', decimalSource: 'detected' });
+    });
+
+    test('OFX has no group separator: a lone comma is the decimal one even before three digits', () => {
+      expect(parseOfx(ofx('-1,234')).map((t) => t.amount)).toEqual([-1.234]);
+    });
+
+    test('standard decimal-point amounts are unchanged', () => {
+      const { transactions, warnings } = parseOfxDetailed(ofx('-12.50', '-1234.56', '100', '-0.5'));
+      expect(transactions.map((t) => t.amount)).toEqual([-12.5, -1234.56, 100, -0.5]);
+      expect(warnings).toEqual([]);
+    });
+
+    test('mixed formats fail the whole file', () => {
+      expect(() => parseOfx(ofx('-12,50', '-12.50'))).toThrow('mix number formats');
     });
   });
 });

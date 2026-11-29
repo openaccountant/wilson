@@ -1,6 +1,14 @@
 import { parse } from 'csv-parse/sync';
 import type { ParsedTransaction } from './chase.js';
-import { parseAmount } from './amount.js';
+import { parseAmount, resolveDecimalSeparator } from './amount.js';
+import { parseNumericDate, resolveDateOrder } from './date.js';
+import {
+  looksNumeric,
+  unreadableAmounts,
+  UnreadableLog,
+  type ImportParseOptions,
+  type ParseReport,
+} from './report.js';
 
 /** Patterns used to auto-detect column roles from headers. */
 const DATE_PATTERNS = /^(date|transaction\s*date|trans\s*date|posted?\s*date)$/i;
@@ -14,6 +22,9 @@ const CREDIT_PATTERNS = /^(credit|deposit)$/i;
 // multiple accounts in one file and name the account per row.
 const ACCOUNT_PATTERNS = /^(account|account\s*name)$/i;
 
+/** Column delimiters tried, in order, against each candidate header row. */
+const DELIMITERS = [',', ';', '\t'];
+
 /**
  * Some exports (e.g. Quicken's "Transaction Report" CSV) prepend a title and
  * report-metadata lines — like "All Transactions" / "Report Created: ..." —
@@ -21,22 +32,27 @@ const ACCOUNT_PATTERNS = /^(account|account\s*name)$/i;
  * Scans for the first line that looks like one (contains both a date-like
  * and a description-like column) and strips everything before it, the same
  * way `parseBofA` strips BofA's non-CSV preamble.
+ *
+ * The header row also reveals the delimiter: exports from decimal-comma locales
+ * separate columns with `;` (the comma being taken), and some use tabs.
  */
-function stripReportPreamble(content: string): string {
+function stripReportPreamble(content: string): { content: string; delimiter: string } {
   // Strip a leading UTF-8 BOM (common in Excel/Windows-originated exports),
   // which would otherwise corrupt the first cell of whichever line it lands on.
   const lines = content.replace(/^﻿/, '').split(/\r?\n/);
   for (let i = 0; i < Math.min(lines.length, 20); i++) {
-    const cells = lines[i].split(',').map((c) => c.trim().replace(/^"|"$/g, ''));
-    const hasDate = cells.some((c) => DATE_PATTERNS.test(c));
-    const hasDesc = cells.some((c) => DESCRIPTION_PATTERNS.test(c));
-    if (hasDate && hasDesc) {
-      return lines.slice(i).join('\n');
+    for (const delimiter of DELIMITERS) {
+      const cells = lines[i].split(delimiter).map((c) => c.trim().replace(/^"|"$/g, ''));
+      const hasDate = cells.some((c) => DATE_PATTERNS.test(c));
+      const hasDesc = cells.some((c) => DESCRIPTION_PATTERNS.test(c));
+      if (hasDate && hasDesc) {
+        return { content: lines.slice(i).join('\n'), delimiter };
+      }
     }
   }
   // No recognizable header found — return as-is and let the caller's
   // column-detection error surface with the real (unmodified) headers.
-  return content;
+  return { content, delimiter: ',' };
 }
 
 /**
@@ -45,17 +61,29 @@ function stripReportPreamble(content: string): string {
  * Looks for headers matching date, description, and amount patterns.
  * If separate debit/credit columns are found, merges them (debit = negative, credit = positive).
  * Tries to detect sign convention: if no amount is negative and most are positive, assumes positive = expense and negates.
+ *
+ * The number format (decimal point vs decimal comma) and the date order
+ * (month-first vs day-first) are decided once for the whole file from every
+ * row — see `resolveDecimalSeparator` and `resolveDateOrder` — or taken from
+ * `options`. Contradictory rows throw. Use `parseGenericCSVDetailed` to get
+ * the warnings raised when the file leaves either one ambiguous.
  */
-export function parseGenericCSV(content: string): ParsedTransaction[] {
-  const cleaned = stripReportPreamble(content);
+export function parseGenericCSV(content: string, options: ImportParseOptions = {}): ParsedTransaction[] {
+  return parseGenericCSVDetailed(content, options).transactions;
+}
+
+/** `parseGenericCSV` plus its warnings and the format the file was read with. */
+export function parseGenericCSVDetailed(content: string, options: ImportParseOptions = {}): ParseReport {
+  const { content: cleaned, delimiter } = stripReportPreamble(content);
   const records = parse(cleaned, {
+    delimiter,
     columns: true,
     skip_empty_lines: true,
     trim: true,
     relax_column_count: true,
   }) as Record<string, string>[];
 
-  if (records.length === 0) return [];
+  if (records.length === 0) return { transactions: [], warnings: [], detected: {} };
 
   const headers = Object.keys(records[0]);
 
@@ -85,6 +113,22 @@ export function parseGenericCSV(content: string): ParsedTransaction[] {
   // must not be dropped); a lone debit/credit-ish column only counts without an amount.
   const hasSeparateDebitCredit = !!((debitCol && creditCol) || ((debitCol || creditCol) && !amountCol));
 
+  // Number format and date order are properties of the file: decide each once,
+  // from every row, before reading any value.
+  const amountCols = [amountCol, debitCol, creditCol].filter((c): c is string => !!c);
+  const number = resolveDecimalSeparator(
+    records.flatMap((row) => amountCols.map((c) => row[c] ?? '')),
+    { override: options.decimal },
+  );
+  const dates = resolveDateOrder(records.map((row) => row[dateCol] ?? ''), { override: options.dateOrder });
+  const toAmount = (raw: string): number => parseAmount(raw, number.decimal);
+  const warnings = [...number.warnings, ...dates.warnings];
+  const unreadable = unreadableAmounts();
+  const unreadableDates = new UnreadableLog(
+    (n, samples) =>
+      `${n} row${n === 1 ? ' has' : 's have'} a date that could not be read (${samples}); ${n === 1 ? 'it was' : 'they were'} kept as written.`,
+  );
+
   // First pass: parse raw amounts. In split mode a row's value comes from the
   // Debit/Credit cells; a row with no usable split value (blank, non-numeric or a
   // "0.00" placeholder in both) falls back to the Amount column, whose sign
@@ -104,16 +148,20 @@ export function parseGenericCSV(content: string): ParsedTransaction[] {
     let fromAmount = false;
 
     if (hasSeparateDebitCredit) {
-      const debit = debitCol ? parseAmount(row[debitCol] ?? '') : NaN;
-      const credit = creditCol ? parseAmount(row[creditCol] ?? '') : NaN;
+      const debit = debitCol ? toAmount(row[debitCol] ?? '') : NaN;
+      const credit = creditCol ? toAmount(row[creditCol] ?? '') : NaN;
       // A zero is a placeholder for "not this side", never a value that outranks the other column.
       const debitVal = Number.isFinite(debit) && debit !== 0 ? -Math.abs(debit) : 0;
       const creditVal = Number.isFinite(credit) && credit !== 0 ? Math.abs(credit) : 0;
       const split = debitVal + creditVal;
-      const rowAmount = amountCol ? parseAmount(row[amountCol] ?? '') : NaN;
+      const rowAmount = amountCol ? toAmount(row[amountCol] ?? '') : NaN;
       if (debitVal === 0 && creditVal === 0) {
         // No split value on this row: Amount column, else a blank row to skip.
-        if (!Number.isFinite(rowAmount) || rowAmount === 0) continue;
+        if (!Number.isFinite(rowAmount) || rowAmount === 0) {
+          const bad = amountCols.map((c) => row[c]).find((raw) => looksNumeric(raw) && isNaN(toAmount(raw)));
+          if (bad) unreadable.add(bad);
+          continue;
+        }
         amount = rowAmount;
         fromAmount = true;
       } else {
@@ -127,11 +175,17 @@ export function parseGenericCSV(content: string): ParsedTransaction[] {
         }
       }
     } else {
-      amount = parseAmount(row[amountCol!] ?? '0');
-      if (isNaN(amount)) continue;
+      const raw = row[amountCol!] ?? '0';
+      amount = toAmount(raw);
+      if (isNaN(amount)) {
+        if (looksNumeric(raw)) unreadable.add(raw);
+        continue;
+      }
     }
 
-    const date = normalizeDate(rawDate);
+    const isoDate = parseNumericDate(rawDate, dates.order);
+    if (isoDate === null) unreadableDates.add(rawDate);
+    const date = isoDate ?? rawDate.trim();
     const accountName = accountCol ? row[accountCol]?.trim() || undefined : undefined;
     rawTransactions.push({ date, description: description.trim(), amount, accountName, fromAmount });
   }
@@ -168,36 +222,16 @@ export function parseGenericCSV(content: string): ParsedTransaction[] {
     account_name: t.accountName,
   }));
 
-  return transactions;
-}
-
-/**
- * Attempt to normalize various date formats to YYYY-MM-DD.
- * Supports: MM/DD/YYYY, MM-DD-YYYY, YYYY-MM-DD, YYYY/MM/DD, DD/MM/YYYY (if month > 12 detected).
- */
-function normalizeDate(raw: string): string {
-  const trimmed = raw.trim();
-
-  // Already YYYY-MM-DD
-  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
-    return trimmed;
-  }
-
-  // YYYY/MM/DD
-  if (/^\d{4}\/\d{2}\/\d{2}$/.test(trimmed)) {
-    return trimmed.replace(/\//g, '-');
-  }
-
-  // MM/DD/YYYY or MM-DD-YYYY
-  const slashMatch = trimmed.match(/^(\d{1,2})[/\-](\d{1,2})[/\-](\d{4})$/);
-  if (slashMatch) {
-    const [, first, second, year] = slashMatch;
-    // If first > 12, assume DD/MM/YYYY
-    const month = parseInt(first) > 12 ? second : first;
-    const day = parseInt(first) > 12 ? first : second;
-    return `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
-  }
-
-  // Fallback: return as-is
-  return trimmed;
+  unreadable.flush(warnings);
+  unreadableDates.flush(warnings);
+  return {
+    transactions,
+    warnings,
+    detected: {
+      decimal: number.decimal,
+      decimalSource: number.source,
+      dateOrder: dates.order,
+      dateOrderSource: dates.source,
+    },
+  };
 }

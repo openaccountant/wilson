@@ -1,5 +1,7 @@
 import { parse } from 'csv-parse/sync';
 import type { ParsedTransaction } from './chase.js';
+import { parseAmount } from './amount.js';
+import { looksNumeric, unreadableAmounts, type ParseReport, type UnreadableLog } from './report.js';
 
 /**
  * Parse a Bank of America CSV export (checking/savings or credit card).
@@ -15,10 +17,19 @@ import type { ParsedTransaction } from './chase.js';
  * This matches our internal convention, so amounts are kept as-is.
  */
 export function parseBofA(content: string): ParsedTransaction[] {
-  if (content.includes('Posted Date') && content.includes('Reference Number')) {
-    return parseBofACreditCard(content);
-  }
-  return parseBofAChecking(content);
+  return parseBofADetailed(content).transactions;
+}
+
+/** `parseBofA` plus warnings about rows it had to leave out. BofA is a US format: month-first dates, decimal point. */
+export function parseBofADetailed(content: string): ParseReport {
+  const unreadable = unreadableAmounts();
+  const transactions =
+    content.includes('Posted Date') && content.includes('Reference Number')
+      ? parseBofACreditCard(content, unreadable)
+      : parseBofAChecking(content, unreadable);
+  const warnings: string[] = [];
+  unreadable.flush(warnings);
+  return { transactions, warnings, detected: { decimal: '.', decimalSource: 'default', dateOrder: 'mdy', dateOrderSource: 'none' } };
 }
 
 /**
@@ -51,7 +62,7 @@ function parseBofADate(dateStr: string): string {
  * Parse BofA checking/savings CSV.
  * Headers: Date,Description,Amount,Running Bal.
  */
-function parseBofAChecking(content: string): ParsedTransaction[] {
+function parseBofAChecking(content: string, unreadable: UnreadableLog): ParsedTransaction[] {
   const cleaned = stripNonCsvHeaders(content);
   const records = parse(cleaned, {
     columns: true,
@@ -77,9 +88,10 @@ function parseBofAChecking(content: string): ParsedTransaction[] {
     }
 
     const date = parseBofADate(rawDate);
-    const amount = parseFloat(rawAmount.replace(/,/g, ''));
+    const amount = parseAmount(rawAmount);
 
     if (isNaN(amount)) {
+      if (looksNumeric(rawAmount)) unreadable.add(rawAmount);
       continue;
     }
 
@@ -98,7 +110,7 @@ function parseBofAChecking(content: string): ParsedTransaction[] {
  * Parse BofA credit card CSV.
  * Headers: Posted Date,Reference Number,Payee,Address,Amount
  */
-function parseBofACreditCard(content: string): ParsedTransaction[] {
+function parseBofACreditCard(content: string, unreadable: UnreadableLog): ParsedTransaction[] {
   const records = parse(content, {
     columns: true,
     skip_empty_lines: true,
@@ -119,9 +131,10 @@ function parseBofACreditCard(content: string): ParsedTransaction[] {
     }
 
     const date = parseBofADate(rawDate);
-    const amount = parseFloat(rawAmount.replace(/,/g, ''));
+    const amount = parseAmount(rawAmount);
 
     if (isNaN(amount)) {
+      if (looksNumeric(rawAmount)) unreadable.add(rawAmount);
       continue;
     }
 
