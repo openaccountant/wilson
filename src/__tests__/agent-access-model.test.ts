@@ -192,3 +192,13 @@ describe('audit rows', () => {
     expect(() => formatAuditRow(entry({ ts: 'garbage' }))).not.toThrow();
   });
 });
+
+describe('stdio-only tool rows (#219)', () => {
+  test('a stdio-only tool shows its policy but cannot be granted to a tab', () => {
+    const state = { enabled: true, role: 'admin', tools: [tool({ name: 'import_file', classification: 'mutating', policy: 'ask', stdioOnly: true })] } as unknown as AgentState;
+    const [row] = buildToolRows(state, 'admin');
+    expect(row.policy).toBe('ask');
+    expect(row.grantable).toBe(false);
+    expect(row.grantBlockedReason).toContain('Claude Desktop');
+  });
+});

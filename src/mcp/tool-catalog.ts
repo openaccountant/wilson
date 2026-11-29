@@ -766,6 +766,34 @@ export const MCP_TOOL_CATALOG: McpToolDef[] = [
   },
 ];
 
+/**
+ * Tools only the stdio server (`wilson --mcp-server`, the Claude Desktop extension) offers. They have an owner policy
+ * row in Settings → Agent access but no browser transport, so they live outside MCP_TOOL_CATALOG: the WebMCP/HTTP tool
+ * set and everything pinned to it stay as they were. Reached only through `getPolicyToolDef`.
+ */
+export const STDIO_ONLY_TOOLS: McpToolDef[] = [
+  {
+    name: 'import_file',
+    description: 'Claude Desktop extension only: imports a bank export (CSV, OFX, QFX or QIF) from your import folders. Each import is confirmed.',
+    zodShape: {},
+    classification: 'mutating',
+    minRole: 'admin',
+    untrustedOutput: false,
+    transports: [],
+    defaultPolicy: 'ask',
+    surface: 'global',
+    exposure: 'imperative',
+    example: {},
+  },
+];
+
+const STDIO_ONLY_BY_NAME = new Map(STDIO_ONLY_TOOLS.map((t) => [t.name, t]));
+
+/** A tool that has an owner policy: any catalog tool, or a stdio-only one. */
+export function getPolicyToolDef(name: string): McpToolDef | undefined {
+  return CATALOG_BY_NAME.get(name) ?? STDIO_ONLY_BY_NAME.get(name);
+}
+
 const CATALOG_BY_NAME = new Map(MCP_TOOL_CATALOG.map((t) => [t.name, t]));
 
 export function getToolDef(name: string): McpToolDef | undefined {

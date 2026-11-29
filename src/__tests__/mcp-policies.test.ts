@@ -126,7 +126,7 @@ describe('who may set a policy', () => {
     const rows = listPolicies(db, null);
     expect(rows.find((r) => r.tool === 'get_cash_forecast')).toEqual({ tool: 'get_cash_forecast', policy: 'ask', effective: 'ask' });
     expect(rows.find((r) => r.tool === 'update_transaction')).toEqual({ tool: 'update_transaction', policy: 'ask', effective: 'ask' });
-    expect(rows).toHaveLength(MCP_TOOL_CATALOG.length);
+    expect(rows).toHaveLength(MCP_TOOL_CATALOG.length + 1);
   });
 });
 
@@ -187,5 +187,29 @@ describe('policy is enforced on the one call path', () => {
     const out = await callTool(db, scope, grants.search_transactions, 'search_transactions', { query: 'groceries' }, 'imperative');
     expect(out).toMatchObject({ ok: true, kind: 'read' });
     expect(firstTxnId(db)).toBeGreaterThan(0);
+  });
+});
+
+describe('import_file (stdio-only tool, #219)', () => {
+  test('has an Agent access row without joining the WebMCP/HTTP catalog', () => {
+    const db = createTestDb();
+    expect(MCP_TOOL_CATALOG.some((d) => d.name === 'import_file')).toBe(false);
+    expect(listPolicies(db, null).find((r) => r.tool === 'import_file')).toEqual({ tool: 'import_file', policy: 'ask', effective: 'ask' });
+  });
+
+  test('the owner can turn it off, and the stdio server sees the off row', async () => {
+    const db = createTestDb();
+    const { importPolicyOff } = await import('../mcp/stdio-server.js');
+    expect(importPolicyOff(db)).toBe(false);
+    expect(setPolicy(db, admin, 'import_file', 'off').ok).toBe(true);
+    expect(getConfiguredPolicy(db, null, 'import_file')).toBe('off');
+    expect(importPolicyOff(db)).toBe(true);
+    expect(setPolicy(db, admin, 'import_file', 'allow').ok).toBe(false);
+  });
+
+  test('a viewer cannot change it, and a tab cannot be granted it', () => {
+    const db = createTestDb();
+    expect(setPolicy(db, viewer, 'import_file', 'off')).toMatchObject({ ok: false, code: 'role_forbidden' });
+    expect(grantLocalAccess(db, testScope(), ['import_file']).ok).toBe(false);
   });
 });

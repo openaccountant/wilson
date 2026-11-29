@@ -5,7 +5,7 @@
  * policy is, which grants this tab holds, or what is waiting for approval.
  */
 import type { Database } from '../db/compat-sqlite.js';
-import { MCP_TOOL_CATALOG } from './tool-catalog.js';
+import { MCP_TOOL_CATALOG, STDIO_ONLY_TOOLS } from './tool-catalog.js';
 import { listActiveGrants, isAgentAccessEnabled, type OperationActor, type RequestScope } from './engine.js';
 import { getConfiguredPolicy } from './policies.js';
 import { GRANT_TTL_OPTIONS, getGrantTtlMinutes, getJudgeDailyLimit } from './agent-settings.js';
@@ -23,6 +23,8 @@ export interface AgentStateTool {
   lockReason?: string;
   grant: { id: string; expiresAt: string } | null;
   exposure: 'imperative' | 'declarative';
+  /** Only the Claude Desktop extension offers it: a policy row, never a tab grant. */
+  stdioOnly?: true;
 }
 
 export interface AgentStateBody {
@@ -70,6 +72,21 @@ export function buildAgentState(
       exposure: def.exposure,
     };
   });
+
+  for (const def of STDIO_ONLY_TOOLS) {
+    const lock = lockFor(def.classification, actor.role);
+    tools.push({
+      name: def.name,
+      description: def.description,
+      classification: def.classification,
+      policy: getConfiguredPolicy(db, actor.userId, def.name),
+      policyLocked: lock.locked,
+      ...(lock.reason ? { lockReason: lock.reason } : {}),
+      grant: null,
+      exposure: def.exposure,
+      stdioOnly: true,
+    });
+  }
 
   return {
     enabled: isAgentAccessEnabled(),

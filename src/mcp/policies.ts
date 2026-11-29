@@ -17,7 +17,7 @@
  * auth-off (0) row, so enabling auth never undoes an Off. A viewer may only set policies on read tools.
  */
 import type { Database } from '../db/compat-sqlite.js';
-import { MCP_TOOL_CATALOG, getToolDef, isChangeTool, type McpToolDef, type ToolPolicy } from './tool-catalog.js';
+import { MCP_TOOL_CATALOG, STDIO_ONLY_TOOLS, getPolicyToolDef, isChangeTool, type McpToolDef, type ToolPolicy } from './tool-catalog.js';
 import { isAgentAccessEnabled } from './global-state.js';
 import { lockFor } from '../dashboard/agent-access-model.js';
 import { markOperationStatus, type McpOperation, type Role } from './store.js';
@@ -86,7 +86,7 @@ function storedPolicy(db: Database, userId: number | null, tool: string): Policy
 
 /** What the user chose (or the tool's default), clamped. Ignores the kill switch: this is what the table shows. */
 export function getConfiguredPolicy(db: Database, userId: number | null, tool: string): Policy {
-  const def = getToolDef(tool);
+  const def = getPolicyToolDef(tool);
   if (!def) return 'off';
   return clamp(def, storedPolicy(db, userId, tool) ?? def.defaultPolicy);
 }
@@ -98,7 +98,7 @@ export function getEffectivePolicy(db: Database, userId: number | null, tool: st
 }
 
 export function setPolicy(db: Database, actor: PolicyActor, tool: string, policy: string): PolicyResult {
-  const def = getToolDef(tool);
+  const def = getPolicyToolDef(tool);
   if (!def) {
     const hint = retiredNameHint(tool);
     return { ok: false, status: 404, code: 'unknown_tool', error: `Unknown tool "${tool.slice(0, 30)}"${hint ? `: ${hint}` : ''}` };
@@ -172,9 +172,9 @@ export interface PolicyRow {
   effective: Policy;
 }
 
-/** Every catalog tool's configured and effective policy for this user, in catalog order. */
+/** Every catalog tool's (and every stdio-only tool's) configured and effective policy for this user, in catalog order. */
 export function listPolicies(db: Database, userId: number | null): PolicyRow[] {
-  return MCP_TOOL_CATALOG.map((def) => ({
+  return [...MCP_TOOL_CATALOG, ...STDIO_ONLY_TOOLS].map((def) => ({
     tool: def.name,
     policy: getConfiguredPolicy(db, userId, def.name),
     effective: getEffectivePolicy(db, userId, def.name),

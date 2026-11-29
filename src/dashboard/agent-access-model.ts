@@ -25,6 +25,8 @@ export interface AgentToolState {
   grant: { id: string; expiresAt: string } | null;
   /** `declarative`: a form in the page exposes it. Absent on older servers (treated as `imperative`). */
   exposure?: string;
+  /** Only the Claude Desktop extension offers it: a policy row, but nothing to grant to a tab. */
+  stdioOnly?: boolean;
 }
 
 /** The slice of an operation the cards need; the server's OperationView has more. */
@@ -175,6 +177,7 @@ export function buildToolRows(state: AgentState, role: string): ToolRow[] {
     let grantBlockedReason: string | null = null;
     if (!state.enabled) grantBlockedReason = 'Agent access is off';
     else if (locked) grantBlockedReason = lockReason;
+    else if (tool.stdioOnly) grantBlockedReason = 'Used by the Claude Desktop extension, not by browser tabs';
     else if (policy === 'off') grantBlockedReason = 'Turned off in your policies';
 
     return {
