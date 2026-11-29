@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { createCosBridgeClient, openPageCosBridge, serveCosBridge, type BridgePort } from '../dashboard/ui/src/hybrid/cos-bridge.js';
+import { createCosBridgeClient, createCosBridgeSlot, openPageCosBridge, serveCosBridge, type BridgePort } from '../dashboard/ui/src/hybrid/cos-bridge.js';
 import { createModelCache, type CosHashDescriptor, type CosLike, type Manifest } from '../dashboard/ui/src/hybrid/model-cache.js';
 import { createWorkerBackend, type WorkerLike } from '../dashboard/ui/src/hybrid/model-backend.js';
 import { isMainToWorker, type MainToWorker } from '../dashboard/ui/src/hybrid/worker-protocol.js';
@@ -99,6 +99,66 @@ describe('COS bridge over a MessageChannel', () => {
     expect(store.size).toBe(0);
     expect(await (await mc.match(url))!.text()).toBe('wwww');
     close();
+  });
+});
+
+describe('a re-init replaces the bridge port', () => {
+  /** Fails the test instead of hanging when `p` is still pending after `ms`. */
+  const within = <T>(p: Promise<T>, ms = 1000): Promise<T> =>
+    Promise.race([p, new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`still pending after ${ms} ms`)), ms))]);
+
+  test('closing a client rejects pending and later calls at once, not after the 120 s timeout', async () => {
+    const ch = new MessageChannel(); // nobody serves port1: every request stays pending
+    const client = createCosBridgeClient(ch.port2 as unknown as BridgePort);
+    const pending = client.getFileHandle!(HASH).catch((e) => e);
+    client.close();
+    expect((await within(pending)).name).toBe('InvalidStateError');
+    expect((await within(client.getFileHandle!(HASH).catch((e) => e))).name).toBe('InvalidStateError');
+    ch.port1.close();
+  });
+
+  test('the slot retires the old client and hands out one on the new port', async () => {
+    const slot = createCosBridgeSlot();
+    expect(slot.current()).toBeNull();
+    const dead = new MessageChannel(); // bridge #1: the page end is closed, like after a re-init
+    slot.set(dead.port2 as unknown as BridgePort);
+    const first = slot.current()!;
+    dead.port1.close();
+    const stuck = first.getFileHandle!(HASH).catch((e) => e);
+
+    const page = pageCos('getFileHandle');
+    const live = new MessageChannel();
+    serveCosBridge(live.port1 as unknown as BridgePort, page.cos);
+    slot.set(live.port2 as unknown as BridgePort);
+    expect(slot.current()).not.toBe(first);
+    expect((await within(stuck)).name).toBe('InvalidStateError');
+    expect((await within(slot.current()!.getFileHandle!(HASH).catch((e) => e))).name).toBe('NotFoundError');
+    expect(page.calls).toHaveLength(1);
+
+    slot.set(null);
+    expect(slot.current()).toBeNull();
+    live.port1.close();
+  });
+
+  test('a model cache still holding a retired client falls through to the Cache API and then stores there', async () => {
+    const slot = createCosBridgeSlot();
+    const dead = new MessageChannel();
+    slot.set(dead.port2 as unknown as BridgePort);
+    const store = new Map<string, Response>();
+    const events: string[] = [];
+    const mc = createModelCache({
+      openCache: async () => ({ match: async (k) => store.get(k)?.clone(), put: async (k, r) => void store.set(k, r) }),
+      cos: slot.current(),
+      fetchManifest: async () => new Map([['onnx/model_q4f16.onnx', { size: 4, sha256: SHA256 }]]) as Manifest,
+      onEvent: (e) => events.push(`${e.kind}:${e.source ?? e.detail ?? ''}`),
+    });
+    slot.set(null); // re-init without a port: the cache's client is now closed
+    const url = `https://huggingface.co/a/b/resolve/${'0'.repeat(40)}/onnx/model_q4f16.onnx`;
+    expect(await within(mc.match(url))).toBeUndefined();
+    await within(mc.put(url, new Response('wwww')));
+    expect(await (await within(mc.match(url)))!.text()).toBe('wwww');
+    expect(events).toEqual(['cos-error:InvalidStateError', 'miss:', 'store-failed:cos-write', 'store:cache-write', 'cos-error:InvalidStateError', 'hit:cache']);
+    dead.port1.close();
   });
 });
 

@@ -301,9 +301,9 @@ export function createModelEngine(engineOpts: ModelEngineOpts) {
   let model: WorkerModelConfig | null = null;
   let origin = '';
 
-  /** The installed weight cache and the COS setting it was built for. */
+  /** The installed weight cache and the COS handle it was built with (null: COS off or absent). */
   let modelCache: ModelCache | null = null;
-  let modelCacheCos: boolean | null = null;
+  let modelCacheCos: CosLike | null = null;
   let persistResult: PersistResult | null = null;
   /** Duration of the most recent load that actually built the pipeline (what the benchmark reports). */
   let lastFreshLoadMs: number | null = null;
@@ -331,12 +331,16 @@ export function createModelEngine(engineOpts: ModelEngineOpts) {
     }
   }
 
-  /** Install (or rebuild, when the COS flag changed) the custom cache on transformers.js's env. */
+  /**
+   * Install the custom cache on transformers.js's env, or rebuild it when the COS
+   * handle changed: the flag flipped, or a worker re-init brought a new page-bridge
+   * port (the old handle is then bound to a closed port and must not be reused).
+   */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   function installCache(env: any, wantCos: boolean): ModelCache | null {
     if (!openCache) return null;
-    if (modelCache && modelCacheCos === wantCos) return modelCache;
-    const cos = wantCos ? (engineOpts.cos ?? defaultCos)() : null;
+    const cos = (wantCos ? (engineOpts.cos ?? defaultCos)() : null) ?? null;
+    if (modelCache && modelCacheCos === cos) return modelCache;
     modelCache = createModelCache({
       openCache,
       cos,
@@ -346,7 +350,7 @@ export function createModelEngine(engineOpts: ModelEngineOpts) {
       // Read `model` at call time: the pinned repo can change after the cache is built.
       skipStore: (ref) => ref.revision === 'main' && !!model?.revision && ref.repo === model.repo,
     });
-    modelCacheCos = wantCos;
+    modelCacheCos = cos;
     env.useCustomCache = true;
     env.customCache = modelCache;
     return modelCache;
@@ -578,25 +582,26 @@ export function createModelEngine(engineOpts: ModelEngineOpts) {
     }
   }
 
-  /** Hub files in the weight cache (M4). Empty when the custom cache is not installed yet. */
+  /** The cache for the current model config (installed or rebuilt as needed); null when disabled. */
+  async function currentCache(): Promise<ModelCache | null> {
+    if (!openCache) return null;
+    const tf = await engineOpts.loadTransformers();
+    return installCache(tf.env, model?.crossOriginStorage === true);
+  }
+
+  /** Hub files in the weight cache (M4). Empty when the custom cache is disabled. */
   async function cacheStats(): Promise<CacheStats & { persisted: boolean | null }> {
     const persisted = persistResult && !persistResult.unsupported ? persistResult.persisted : null;
-    if (!modelCache) {
-      if (!openCache) return { groups: [], totalBytes: 0, cosActive: false, persisted };
-      const tf = await engineOpts.loadTransformers();
-      installCache(tf.env, model?.crossOriginStorage === true);
-    }
-    return { ...(await modelCache!.stats()), persisted };
+    const cache = await currentCache();
+    if (!cache) return { groups: [], totalBytes: 0, cosActive: false, persisted };
+    return { ...(await cache.stats()), persisted };
   }
 
   /** Remove a repo's cached files. A loaded pipeline for it is dropped so the next use reloads cleanly. */
   async function cacheClear(repo: string, revision?: string): Promise<{ removed: number }> {
-    if (!modelCache) {
-      if (!openCache) return { removed: 0 };
-      const tf = await engineOpts.loadTransformers();
-      installCache(tf.env, model?.crossOriginStorage === true);
-    }
-    const removed = await modelCache!.clear({ repo, revision });
+    const cache = await currentCache();
+    if (!cache) return { removed: 0 };
+    const removed = await cache.clear({ repo, revision });
     if (pipelineRepo === repo) dropPipeline();
     return { removed };
   }

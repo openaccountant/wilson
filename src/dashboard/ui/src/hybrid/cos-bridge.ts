@@ -114,9 +114,24 @@ export function serveCosBridge(port: BridgePort, cos: CosLike): void {
   };
 }
 
+/** A bridge client the worker can retire when `init` replaces its port. */
+export type CosBridgeClient = CosLike & {
+  /**
+   * Retire the client: every pending call and every later one rejects at once
+   * (InvalidStateError), and the port is closed. A message posted on a closed
+   * port is dropped silently, so without this a call would wait out the timeout.
+   */
+  close(): void;
+};
+
+function closedError(): Error {
+  return Object.assign(new Error('Cross-Origin Storage bridge is closed'), { name: 'InvalidStateError' });
+}
+
 /** Worker side: a CosLike that forwards every call to the page over `port`. */
-export function createCosBridgeClient(port: BridgePort, timeoutMs: number = COS_BRIDGE_TIMEOUT_MS): CosLike {
+export function createCosBridgeClient(port: BridgePort, timeoutMs: number = COS_BRIDGE_TIMEOUT_MS): CosBridgeClient {
   let nextId = 1;
+  let closed = false;
   const pending = new Map<number, { resolve: (r: Reply & { ok: true }) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
 
   port.onmessage = (ev) => {
@@ -131,6 +146,7 @@ export function createCosBridgeClient(port: BridgePort, timeoutMs: number = COS_
   };
 
   function send(req: RequestBody): Promise<Reply & { ok: true }> {
+    if (closed) return Promise.reject(closedError());
     const id = nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -149,6 +165,21 @@ export function createCosBridgeClient(port: BridgePort, timeoutMs: number = COS_
   }
 
   return {
+    close() {
+      if (closed) return;
+      closed = true;
+      for (const p of pending.values()) {
+        clearTimeout(p.timer);
+        p.reject(closedError());
+      }
+      pending.clear();
+      port.onmessage = null;
+      try {
+        port.close?.();
+      } catch {
+        // already closed
+      }
+    },
     async getFileHandle(hash, opts) {
       const { h } = await send({ op: 'open', hash, create: opts?.create === true, ...(opts?.origins ? { origins: opts.origins } : {}) });
       const handle = h!;
@@ -171,6 +202,24 @@ export function createCosBridgeClient(port: BridgePort, timeoutMs: number = COS_
         },
       };
     },
+  };
+}
+
+/**
+ * Worker side: the bridge the worker currently holds. Every `init` carries a new
+ * port (the page closes the old one), so the old client is retired and whoever
+ * asks `current()` next gets the live one. The model engine asks on every cache
+ * install, so its cache never keeps a client bound to a closed port.
+ */
+export function createCosBridgeSlot(timeoutMs: number = COS_BRIDGE_TIMEOUT_MS) {
+  let client: CosBridgeClient | null = null;
+  return {
+    /** Replace the bridge with `port` (null: no bridge). The previous client is closed. */
+    set(port: BridgePort | null): void {
+      client?.close();
+      client = port ? createCosBridgeClient(port, timeoutMs) : null;
+    },
+    current: (): CosLike | null => client,
   };
 }
 

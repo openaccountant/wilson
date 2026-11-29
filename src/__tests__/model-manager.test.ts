@@ -248,6 +248,52 @@ describe('engine: revision, custom cache, persist, bench', () => {
     expect(cosAsked).toBe(1);
   });
 
+  test('the cache follows the current COS handle: a re-init with a new bridge port rebuilds it', async () => {
+    const f = fakeTransformers();
+    const sha256 = 'a'.repeat(64);
+    const basePipeline = f.mod.pipeline;
+    // Like transformers.js, read a weight file through env.customCache while loading.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (f.mod as any).pipeline = async (task: string, repo: string, o: Record<string, unknown>) => {
+      const cache = f.env.customCache as { match(url: string): Promise<Response | undefined> };
+      await cache.match(`https://huggingface.co/${repo}/resolve/${String(o.revision)}/onnx/model_q4f16.onnx`);
+      return basePipeline(task, repo, o);
+    };
+    // Bridge #1's port is closed by the re-init: its calls would never be answered.
+    let deadCalls = 0;
+    const dead = { getFileHandle: () => (deadCalls++, new Promise<never>(() => {})) };
+    let liveCalls = 0;
+    const live = { getFileHandle: async () => { liveCalls++; throw Object.assign(new Error('missing'), { name: 'NotFoundError' }); } };
+    let current: typeof dead | typeof live = dead;
+    const engine = createModelEngine({
+      loadTransformers: async () => f.mod,
+      openCache: async () => new MemCache(),
+      cos: () => current,
+      storage: () => undefined,
+      manifestFetch: async () => new Response(JSON.stringify([{ type: 'file', path: 'onnx/model_q4f16.onnx', size: 4, lfs: { oid: sha256, size: 4 } }])),
+    });
+    // The Settings card asks for stats first, which installs the cache with bridge #1.
+    engine.setModel({ ...MODEL, crossOriginStorage: true }, 'http://127.0.0.1:3000');
+    expect((await engine.cacheStats()).cosActive).toBe(true);
+    const installed = f.env.customCache;
+
+    // The admin picks another model: init arrives with bridge #2.
+    current = live;
+    engine.setModel({ ...MODEL, repo: 'onnx-community/LFM3-1.7B-ONNX', crossOriginStorage: true }, 'http://127.0.0.1:3000');
+    const res = await Promise.race([
+      engine.load(),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('load hung on the closed COS bridge')), 1000)),
+    ]);
+    expect(res.cache).toMatchObject({ cosActive: true, misses: 1 });
+    expect(deadCalls).toBe(0);
+    expect(liveCalls).toBe(1);
+    expect(f.env.customCache).not.toBe(installed);
+    // An unchanged handle keeps the installed cache (no rebuild per call).
+    const rebuilt = f.env.customCache;
+    await engine.cacheStats();
+    expect(f.env.customCache).toBe(rebuilt);
+  });
+
   test('bench measures first token and decode rate from the streamer', async () => {
     const f = fakeTransformers();
     let t = 0;
