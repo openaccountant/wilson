@@ -17,7 +17,7 @@
  * auth-off (0) row, so enabling auth never undoes an Off. A viewer may only set policies on read tools.
  */
 import type { Database } from '../db/compat-sqlite.js';
-import { MCP_TOOL_CATALOG, getToolDef, isChangeTool, type McpToolDef, type ToolPolicy } from './tool-catalog.js';
+import { MCP_TOOL_CATALOG, STDIO_ONLY_TOOLS, isStdioOnlyTool, getPolicyToolDef, isChangeTool, type McpToolDef, type ToolPolicy } from './tool-catalog.js';
 import { isAgentAccessEnabled } from './global-state.js';
 import { lockFor } from '../dashboard/agent-access-model.js';
 import { markOperationStatus, type McpOperation, type Role } from './store.js';
@@ -79,6 +79,17 @@ function storedRow(db: Database, userKey: number, tool: string): Policy | null {
  * the moment the first account exists. A user's own choice always wins.
  */
 function storedPolicy(db: Database, userId: number | null, tool: string): Policy | null {
+  // A stdio-only tool (import_file) has no signed-in user at the call site, so it is one owner-wide setting: the most
+  // restrictive row of any user, the rule the stdio server enforces (importPolicyOff).
+  if (isStdioOnlyTool(tool)) {
+    const rows = db.prepare(`SELECT DISTINCT user_key FROM mcp_tool_policies WHERE tool_name = @tool`).all({ tool }) as Array<{ user_key: number }>;
+    let out: Policy | null = null;
+    for (const r of rows) {
+      const p = storedRow(db, r.user_key, tool);
+      if (p !== null) out = out === null ? p : mostRestrictivePolicy(out, p);
+    }
+    return out;
+  }
   const own = storedRow(db, userKeyOf(userId), tool);
   if (own !== null || userId === null) return own;
   return storedRow(db, 0, tool);
@@ -86,7 +97,7 @@ function storedPolicy(db: Database, userId: number | null, tool: string): Policy
 
 /** What the user chose (or the tool's default), clamped. Ignores the kill switch: this is what the table shows. */
 export function getConfiguredPolicy(db: Database, userId: number | null, tool: string): Policy {
-  const def = getToolDef(tool);
+  const def = getPolicyToolDef(tool);
   if (!def) return 'off';
   return clamp(def, storedPolicy(db, userId, tool) ?? def.defaultPolicy);
 }
@@ -98,7 +109,7 @@ export function getEffectivePolicy(db: Database, userId: number | null, tool: st
 }
 
 export function setPolicy(db: Database, actor: PolicyActor, tool: string, policy: string): PolicyResult {
-  const def = getToolDef(tool);
+  const def = getPolicyToolDef(tool);
   if (!def) {
     const hint = retiredNameHint(tool);
     return { ok: false, status: 404, code: 'unknown_tool', error: `Unknown tool "${tool.slice(0, 30)}"${hint ? `: ${hint}` : ''}` };
@@ -121,6 +132,8 @@ export function setPolicy(db: Database, actor: PolicyActor, tool: string, policy
     ON CONFLICT(user_key, tool_name) DO UPDATE SET policy = excluded.policy, updated_at = excluded.updated_at
   `);
   db.transaction(() => {
+    // One owner-wide setting for a stdio-only tool: drop every other user's row so the choice is what is enforced.
+    if (isStdioOnlyTool(def.name)) db.prepare(`DELETE FROM mcp_tool_policies WHERE tool_name = @tool AND user_key != @userKey`).run({ tool: def.name, userKey: userKeyOf(actor.userId) });
     for (const name of [def.name, ...retiredNamesFor(def.name)]) upsert.run({ userKey: userKeyOf(actor.userId), tool: name, policy: wanted });
   })();
   // Off beats a card that is already waiting: approving it later would run a tool the user has since turned off.
@@ -172,9 +185,9 @@ export interface PolicyRow {
   effective: Policy;
 }
 
-/** Every catalog tool's configured and effective policy for this user, in catalog order. */
+/** Every catalog tool's (and every stdio-only tool's) configured and effective policy for this user, in catalog order. */
 export function listPolicies(db: Database, userId: number | null): PolicyRow[] {
-  return MCP_TOOL_CATALOG.map((def) => ({
+  return [...MCP_TOOL_CATALOG, ...STDIO_ONLY_TOOLS].map((def) => ({
     tool: def.name,
     policy: getConfiguredPolicy(db, userId, def.name),
     effective: getEffectivePolicy(db, userId, def.name),
