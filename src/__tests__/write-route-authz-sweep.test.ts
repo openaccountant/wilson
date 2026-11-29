@@ -60,6 +60,8 @@ const ROUTES: RouteRow[] = [
   { file: S, method: 'POST', pattern: '/api/auth/setup', path: '/api/auth/setup', body: { username: 'evil', password: 'password123' }, kind: 'public', reason: 'First-admin bootstrap: public only while 0 users exist (server.ts:519); with users it must refuse everyone', viewerMustNot2xx: true },
   { file: S, method: 'POST', pattern: '/api/auth/login', path: '/api/auth/login', kind: 'public', reason: 'Login itself; carries no token' },
   { file: S, method: 'POST', pattern: '/api/auth/logout', path: '/api/auth/logout', kind: 'self', reason: 'Ends the caller\'s own session and grants only' },
+  // #218. Not sent with a token here: three wrong current passwords end the caller's session (auth-change-password.test.ts covers the route).
+  { file: S, method: 'POST', pattern: '/api/auth/password', path: '/api/auth/password', kind: 'self', reason: 'Changes the caller\'s own password only, after verifying their current one; any signed-in role may' },
   { file: S, method: 'POST', pattern: '/api/auth/users', path: '/api/auth/users', body: { username: 'viewer-made', password: 'password123', role: 'admin' }, kind: 'refuse', control: { body: { username: 'admin-made', password: 'password123', role: 'viewer' } } },
   { file: S, method: 'DELETE', pattern: '/api/auth/users/:id', path: '/api/auth/users/{adminId}', kind: 'refuse', control: { path: '/api/auth/users/9999' } },
   { file: S, method: 'PATCH', pattern: '/api/auth/config', path: '/api/auth/config', body: { auth_enabled: false }, kind: 'refuse', control: { body: {} } },
