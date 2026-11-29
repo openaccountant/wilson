@@ -11,6 +11,7 @@ import {
 } from '../model/local-chat.js';
 import { createModelEngine, countPromptTokens, BENCH_MAX_NEW_TOKENS, BENCH_MIN_NEW_TOKENS, type TransformersModule } from '../dashboard/ui/src/hybrid/model-engine.js';
 import type { CacheLike } from '../dashboard/ui/src/hybrid/model-cache.js';
+import { createInThreadBackend } from '../dashboard/ui/src/hybrid/model-backend.js';
 import { benchStorageKey, isMainToWorker } from '../dashboard/ui/src/hybrid/worker-protocol.js';
 
 /**
@@ -191,6 +192,42 @@ describe('engine: revision, custom cache, persist, bench', () => {
     await engine.load();
     expect('revision' in f.pipelineCalls[0].o).toBe(false);
     expect(f.env.useCustomCache).toBeUndefined();
+  });
+
+  test('the same repo at a new revision or dtype is a new model: the old pipeline is dropped (applied update)', async () => {
+    const f = fakeTransformers();
+    const engine = createModelEngine({ loadTransformers: async () => f.mod, openCache: null });
+    engine.setModel(MODEL, 'http://127.0.0.1:3000');
+    expect((await engine.load()).loadFresh).toBe(true);
+    // Re-sending the same config (every refreshConfig does) keeps the pipeline.
+    engine.setModel({ ...MODEL }, 'http://127.0.0.1:3000');
+    expect((await engine.load()).loadFresh).toBe(false);
+    expect(f.pipelineCalls).toHaveLength(1);
+
+    const UPDATED = 'e'.repeat(40);
+    engine.setModel({ ...MODEL, revision: UPDATED }, 'http://127.0.0.1:3000');
+    const updated = await engine.load();
+    expect(updated.loadFresh).toBe(true);
+    expect(f.pipelineCalls).toHaveLength(2);
+    expect(f.pipelineCalls[1].o.revision).toBe(UPDATED);
+    // The benchmark runs (and is keyed) on the new revision's pipeline.
+    expect((await engine.bench()).revision).toBe(UPDATED);
+    expect(f.pipelineCalls).toHaveLength(2);
+
+    engine.setModel({ ...MODEL, revision: UPDATED, catalogDtype: 'q4' }, 'http://127.0.0.1:3000');
+    const retyped = await engine.load();
+    expect(retyped).toMatchObject({ loadFresh: true, dtype: 'q4' });
+    expect(f.pipelineCalls[2].o).toMatchObject({ revision: UPDATED, dtype: 'q4' });
+  });
+
+  test('the in-thread backend reads a same-repo revision change as not loaded', async () => {
+    const f = fakeTransformers();
+    const backend = createInThreadBackend(createModelEngine({ loadTransformers: async () => f.mod, openCache: null }), 'http://127.0.0.1:3000');
+    backend.setModel(MODEL);
+    await backend.load();
+    expect(backend.isLoaded!()).toBe(true);
+    backend.setModel({ ...MODEL, revision: 'e'.repeat(40) });
+    expect(backend.isLoaded!()).toBe(false);
   });
 
   test('COS is offered to the cache only when the config enables it', async () => {

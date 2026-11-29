@@ -102,6 +102,14 @@ function defaultStorage() {
     ?.storage;
 }
 
+/**
+ * What makes a loaded pipeline "this model": repo, pinned revision and dtype.
+ * The same repo at a new revision (an applied update) or dtype is another model.
+ */
+export function modelIdentity(cfg: Pick<WorkerModelConfig, 'repo' | 'revision' | 'catalogDtype'>): string {
+  return `${cfg.repo}@${cfg.revision ?? 'main'}:${cfg.catalogDtype ?? 'auto'}`;
+}
+
 /** Adapter identity for benchmark records. Never throws. */
 async function adapterInfo(): Promise<BenchResult['adapter']> {
   try {
@@ -352,17 +360,25 @@ export function createModelEngine(engineOpts: ModelEngineOpts) {
   }> | null = null;
   /** Repo the in-flight/loaded pipelinePromise is for. */
   let pipelineRepo: string | null = null;
+  /** modelIdentity() of the config that pipelinePromise was started for. */
+  let pipelineKey: string | null = null;
   /** The transformers module the loaded pipeline came from (for InterruptableStoppingCriteria). */
   let tfModule: TransformersModule | null = null;
 
-  /** Apply (or change) the model choice. A different repo drops the loaded pipeline. */
+  function dropPipeline(): void {
+    pipelinePromise = null;
+    pipelineRepo = null;
+    pipelineKey = null;
+  }
+
+  /**
+   * Apply (or change) the model choice. A different repo, revision or dtype is a
+   * different model (an applied update keeps the repo), so it drops the loaded pipeline.
+   */
   function setModel(next: WorkerModelConfig, nextOrigin: string): void {
     model = next;
     origin = nextOrigin.replace(/\/+$/, '');
-    if (pipelineRepo !== null && pipelineRepo !== next.repo) {
-      pipelinePromise = null;
-      pipelineRepo = null;
-    }
+    if (pipelineKey !== null && pipelineKey !== modelIdentity(next)) dropPipeline();
   }
 
   /** Layer 2: a real adapter from this very scope (the worker is what will run the model). */
@@ -378,6 +394,7 @@ export function createModelEngine(engineOpts: ModelEngineOpts) {
 
   function startLoad(cfg: WorkerModelConfig, onProgress?: ProgressCb) {
     pipelineRepo = cfg.repo;
+    pipelineKey = modelIdentity(cfg);
     pipelinePromise = (async () => {
       let phase: LoadPhase = 'resolve';
       let cachedBefore: boolean | undefined;
@@ -469,7 +486,7 @@ export function createModelEngine(engineOpts: ModelEngineOpts) {
     if (!model) throw new EngineError({ phase: 'protocol', message: 'model engine used before init' });
     const cfg = model;
     const t0 = performance.now();
-    const fresh = !pipelinePromise || pipelineRepo !== cfg.repo;
+    const fresh = !pipelinePromise || pipelineKey !== modelIdentity(cfg);
     const inflight = fresh ? startLoad(cfg, onProgress) : pipelinePromise!;
     try {
       const { dtype, cache } = await inflight;
@@ -477,10 +494,7 @@ export function createModelEngine(engineOpts: ModelEngineOpts) {
       if (fresh) lastFreshLoadMs = loadMs;
       return { loadMs, loadFresh: fresh, dtype, ...(fresh && cache ? { cache } : {}) };
     } catch (err) {
-      if (pipelinePromise === inflight) {
-        pipelinePromise = null;
-        pipelineRepo = null;
-      }
+      if (pipelinePromise === inflight) dropPipeline();
       throw err;
     }
   }
@@ -583,10 +597,7 @@ export function createModelEngine(engineOpts: ModelEngineOpts) {
       installCache(tf.env, model?.crossOriginStorage === true);
     }
     const removed = await modelCache!.clear({ repo, revision });
-    if (pipelineRepo === repo) {
-      pipelinePromise = null;
-      pipelineRepo = null;
-    }
+    if (pipelineRepo === repo) dropPipeline();
     return { removed };
   }
 

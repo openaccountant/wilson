@@ -14,7 +14,7 @@
  * classifies failures the same way for both backends.
  */
 
-import { toWorkerError, type ModelEngine, type ProgressCb } from './model-engine.js';
+import { modelIdentity, toWorkerError, type ModelEngine, type ProgressCb } from './model-engine.js';
 import { runSubagentOnPort } from './subagent-runner.js';
 import type { PortLike } from '../store/mirror-port-protocol.js';
 import type { CacheStats } from './model-cache.js';
@@ -37,7 +37,7 @@ import {
 } from './worker-protocol.js';
 
 export interface ModelBackend {
-  /** Idempotent. Tells the backend which model to run; a changed repo drops the loaded one. */
+  /** Idempotent. Tells the backend which model to run; a changed repo, revision or dtype drops the loaded one. */
   setModel(cfg: WorkerModelConfig): void;
   probe(): Promise<ProbeResult>;
   /** Load (or reuse) the model. `loadFresh` says whether this call initiated the load. */
@@ -96,20 +96,21 @@ export function createInThreadBackend(engine: ModelEngine, origin: string): Mode
       throw toWorkerError(err);
     }
   };
-  let loadedRepo: string | null = null;
-  let repo: string | null = null;
+  // Keyed like the engine (repo, revision, dtype), so a same-repo update reads as not loaded.
+  let loadedKey: string | null = null;
+  let key: string | null = null;
   return {
     setModel: (cfg) => {
-      repo = cfg.repo;
+      key = modelIdentity(cfg);
       engine.setModel(cfg, origin);
     },
     probe: () => engine.probe(),
     load: async (onProgress) => {
       const result = await guard(() => engine.load(onProgress));
-      loadedRepo = repo;
+      loadedKey = key;
       return result;
     },
-    isLoaded: () => loadedRepo !== null && loadedRepo === repo,
+    isLoaded: () => loadedKey !== null && loadedKey === key,
     bundleAnswer: (query, bundleText, today) => guard(() => engine.bundleAnswer(query, bundleText, today)),
     categorize: (opts) => guard(() => engine.categorize(opts)),
     cacheStats: () => guard(() => engine.cacheStats()),
