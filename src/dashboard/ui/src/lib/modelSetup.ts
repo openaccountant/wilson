@@ -67,3 +67,24 @@ export function catalogOptionLabel(model: CatalogModel): string {
     ? `${model.displayName} (${size} — downloads on first use)`
     : `${model.displayName} (downloads on first use)`;
 }
+
+/** One plain line per Settings → Models task: what it does for the user (#203). */
+export function taskDescription(task: string): string {
+  switch (task) {
+    case 'chat':
+      return 'Answers your questions in Chat.';
+    case 'categorization':
+      return 'Suggests categories for new transactions.';
+    case 'entity-classification':
+      return 'Works out which business or person a transaction belongs to.';
+    case 'embeddings':
+      return 'Finds similar transactions by meaning.';
+    default:
+      return '';
+  }
+}
+
+/** Rows tucked under the "Advanced" disclosure; Chat and Categorization stay up front (#203). */
+export function isAdvancedTask(task: string): boolean {
+  return task === 'entity-classification' || task === 'embeddings';
+}
