@@ -1,6 +1,6 @@
 import { describe, expect, test, beforeEach, afterEach } from 'bun:test';
 import { writeFileSync, unlinkSync, mkdirSync, rmSync } from 'fs';
-import { join } from 'path';
+import { basename, join } from 'path';
 import type { Database } from '../db/compat-sqlite.js';
 import { initImportTool, csvImportTool } from '../tools/import/csv-import.js';
 import { getTransactions } from '../db/queries.js';
@@ -516,7 +516,7 @@ describe('csv_import directory support', () => {
     expect(result.data.filesFailed).toBe(1);
     expect(result.data.totalTransactionsImported).toBe(3);
     const byFile = Object.fromEntries(
-      (result.data.fileResults as { file: string; status: string; warnings?: string[] }[]).map((r) => [r.file.split('/').pop(), r]),
+      (result.data.fileResults as { file: string; status: string; warnings?: string[] }[]).map((r) => [basename(r.file), r]),
     );
     expect(byFile['ambiguous.csv'].status).toBe('failed');
     expect(byFile['chase.csv'].status).toBe('imported');

@@ -94,12 +94,17 @@ describe('the demo seed script', () => {
     expect(source).toContain('already has transactions; delete the scratch HOME and rerun.');
   });
 
+  // The seed guard (scripts/webmcp-live-seed-guard.ts) accepts only a HOME under /private/tmp. Windows has no such
+  // root and its homedir() ignores HOME, so the script refuses there by design; a Linux runner that cannot create
+  // /private is skipped by the catch.
   let home: string | null = null;
-  try {
-    mkdirSync('/private/tmp', { recursive: true });
-    home = mkdtempSync('/private/tmp/demo-seed-test-');
-  } catch {
-    home = null;
+  if (process.platform !== 'win32') {
+    try {
+      mkdirSync('/private/tmp', { recursive: true });
+      home = mkdtempSync('/private/tmp/demo-seed-test-');
+    } catch {
+      home = null;
+    }
   }
   const run = home ? test : test.skip;
   const runSeed = async (homeEnv: string) => {

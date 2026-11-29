@@ -2,7 +2,7 @@
 import { describe, expect, test, beforeAll, afterAll } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, posix, resolve } from 'node:path';
 import { createTestDb, seedTestData } from './helpers.js';
 import { startDashboardServer, stopDashboardServer } from '../dashboard/server.js';
 import { setInitialProfile, closeAll } from '../dashboard/db-manager.js';
@@ -323,7 +323,8 @@ describe('NN-04 static guard: the table covers every mutating route in the sourc
     const swept = new Set(ROUTE_FILES.map((f) => f.replace(/^src\//, '')));
     const unaccounted = modules.filter((m) => {
       if (OUTSIDE_SWEEP[m]) return false;
-      const rel = join('dashboard', m).replace(/\.js$/, '.ts');
+      // An import specifier, not a file path: join it with '/' on every platform (path.join gives '\\' on Windows).
+      const rel = posix.join('dashboard', m).replace(/\.js$/, '.ts');
       return !swept.has(rel);
     });
     expect(unaccounted).toEqual([]);

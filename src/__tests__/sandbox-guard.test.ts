@@ -59,7 +59,9 @@ describe('NN-08 HOME guard (scripts/webmcp-live-seed-guard.ts)', () => {
     }
   });
 
-  test('accepts an existing scratch HOME under /private/tmp (control: the refusals above are not vacuous)', () => {
+  // macOS only: the guard's allow-list is /private/tmp, which a Linux runner cannot create (EACCES on /private) and
+  // which HOME cannot point homedir() at on Windows. Elsewhere the guard refuses every HOME, which the tests above pin.
+  test.skipIf(process.platform !== 'darwin')('accepts an existing scratch HOME under /private/tmp (control: the refusals above are not vacuous)', () => {
     // The guard resolves HOME with realpath, so it must exist (sandbox:up creates it before seeding).
     const home = join(SANDBOX_ROOT, `guard-control-${process.pid}`);
     mkdirSync(home, { recursive: true });
