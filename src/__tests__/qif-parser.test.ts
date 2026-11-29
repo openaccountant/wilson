@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { parseQif, parseQifDate, isQifContent } from '../tools/import/parsers/qif.js';
+import { parseQif, parseQifDetailed, parseQifDate, isQifContent } from '../tools/import/parsers/qif.js';
 
 // Mirror of the parser's simpleHash, to pin legacy external ids.
 function legacyId(input: string): string {
@@ -510,6 +510,78 @@ PA
     test('ids are stable across re-parses of the same file', () => {
       const qif = `D03/01/2026\nT-5.00\nPCoffee\n^\nD03/01/2026\nT-5.00\nPCoffee\n^`;
       expect(ids(qif)).toEqual(ids(qif));
+    });
+  });
+
+  describe('non-US Quicken exports (decided once per file)', () => {
+    test('parseQifDate reads day-first forms when told the file is day-first', () => {
+      expect(parseQifDate("3/ 4'26", 'dmy')).toBe('2026-04-03');
+      expect(parseQifDate('03/04/2026', 'dmy')).toBe('2026-04-03');
+      expect(parseQifDate('25/12/99', 'dmy')).toBe('1999-12-25');
+      expect(parseQifDate("3/ 1' 8", 'dmy')).toBe('2008-01-03');
+      expect(parseQifDate('3.4.2026', 'dmy')).toBe('2026-04-03');
+      // Unchanged default.
+      expect(parseQifDate("3/ 4'26")).toBe('2026-03-04');
+    });
+
+    test('one day-first record makes the whole file day-first', () => {
+      const qif = `!Type:Bank\nD3/ 4'26\nT-10.00\nPA\n^\nD25/ 4'26\nT-20.00\nPB\n^\nD5/ 4'26\nT-30.00\nPC\n^`;
+      const { transactions, warnings, detected } = parseQifDetailed(qif);
+      expect(transactions.map((t) => t.date)).toEqual(['2026-04-03', '2026-04-25', '2026-04-05']);
+      expect(warnings).toEqual([]);
+      expect(detected.dateOrder).toBe('dmy');
+    });
+
+    test('decimal-comma amounts, including splits', () => {
+      const qif = [
+        '!Type:Bank',
+        'D25/04/2026', 'T-1.234,56', 'PMiete', '^',
+        'D26/04/2026', 'T-30,00', 'PMarkt', 'SFood', '$-12,50', 'SHousehold', '$-17,50', '^',
+      ].join('\n');
+      const { transactions, detected } = parseQifDetailed(qif);
+      expect(transactions.map((t) => t.amount)).toEqual([-1234.56, -12.5, -17.5]);
+      expect(detected.decimal).toBe(',');
+    });
+
+    test('all-ambiguous dates: month-first is kept, with a warning; dateOrder overrides', () => {
+      const qif = `!Type:Bank\nD3/ 4'26\nT-10.00\nPA\n^\nD05/06/2026\nT-20.00\nPB\n^`;
+      const assumed = parseQifDetailed(qif);
+      expect(assumed.transactions.map((t) => t.date)).toEqual(['2026-03-04', '2026-05-06']);
+      expect(assumed.warnings).toHaveLength(1);
+      expect(assumed.warnings[0]).toContain('Date order is ambiguous');
+
+      const dmy = parseQifDetailed(qif, { dateOrder: 'dmy' });
+      expect(dmy.transactions.map((t) => t.date)).toEqual(['2026-04-03', '2026-06-05']);
+      expect(dmy.warnings).toEqual([]);
+      expect(parseQif(qif, { dateOrder: 'dmy' }).map((t) => t.date)).toEqual(['2026-04-03', '2026-06-05']);
+    });
+
+    test('contradictory dates fail the whole file', () => {
+      const qif = `!Type:Bank\nD25/ 4'26\nT-10.00\nPA\n^\nD4/25'26\nT-20.00\nPB\n^`;
+      expect(() => parseQif(qif)).toThrow('Dates in this file are inconsistent');
+    });
+
+    test('contradictory number formats fail the whole file', () => {
+      const qif = `!Type:Bank\nD4/25'26\nT-1.234,56\nPA\n^\nD4/26'26\nT-1,234.56\nPB\n^`;
+      expect(() => parseQif(qif)).toThrow('mix number formats');
+    });
+
+    test('an unreadable amount is left out with a warning, not stored as NaN', () => {
+      const qif = `!Type:Bank\nD4/25'26\nT-10.00\nPA\n^\nD4/26'26\nT12.34.56\nPB\n^`;
+      const { transactions, warnings } = parseQifDetailed(qif);
+      expect(transactions.map((t) => t.description)).toEqual(['A']);
+      expect(warnings).toEqual(['1 row was left out because the amount could not be read ("12.34.56").']);
+    });
+
+    test('US Quicken file: month-first, thousands commas, no warnings', () => {
+      const qif = `!Type:Bank\nD3/ 4'26\nT-1,234.56\nPRent\n^\nD3/15'26\nT2,000.00\nPPaycheck\n^`;
+      const { transactions, warnings, detected } = parseQifDetailed(qif);
+      expect(transactions.map((t) => [t.date, t.amount])).toEqual([
+        ['2026-03-04', -1234.56],
+        ['2026-03-15', 2000],
+      ]);
+      expect(warnings).toEqual([]);
+      expect(detected).toEqual({ decimal: '.', decimalSource: 'detected', dateOrder: 'mdy', dateOrderSource: 'detected' });
     });
   });
 });

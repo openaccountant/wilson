@@ -86,4 +86,21 @@ describe('parseChaseCSV', () => {
     const txns = parseChaseCSV(csv);
     expect(txns).toHaveLength(0);
   });
+
+  test('reads thousands separators and currency symbols through the shared amount parser', () => {
+    const csv = [
+      'Transaction Date,Post Date,Description,Category,Type,Amount,Memo',
+      '01/15/2026,01/16/2026,RENT,Home,Sale,"-1,234.56",',
+      '01/16/2026,01/17/2026,REFUND,Shopping,Return,"$2,000.00",',
+    ].join('\n');
+    expect(parseChaseCSV(csv).map((t) => t.amount)).toEqual([-1234.56, 2000]);
+  });
+
+  test('stays month-first even when every date is ambiguous', () => {
+    const csv = [
+      'Transaction Date,Post Date,Description,Category,Type,Amount,Memo',
+      '03/04/2026,03/05/2026,STORE,Shopping,Sale,-5.00,',
+    ].join('\n');
+    expect(parseChaseCSV(csv)[0].date).toBe('2026-03-04');
+  });
 });

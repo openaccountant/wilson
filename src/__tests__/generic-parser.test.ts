@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { parseGenericCSV } from '../tools/import/parsers/generic.js';
+import { parseGenericCSV, parseGenericCSVDetailed } from '../tools/import/parsers/generic.js';
 
 describe('parseGenericCSV', () => {
   describe('column auto-detection', () => {
@@ -366,5 +366,207 @@ describe('parseGenericCSV', () => {
 
     const txns = parseGenericCSV(csv);
     expect(txns.map((t) => t.amount)).toEqual([-1234.56, 2000]);
+  });
+
+  describe('non-US number and date formats (decided once per file)', () => {
+    // German-style export: `;` delimiter, DD.MM.YYYY, decimal comma, `.` grouping.
+    const GERMAN = [
+      'Date;Description;Amount',
+      '03.04.2026;Miete;-1.234,56',
+      '05.04.2026;Kaffee;-4,50',
+      '15.04.2026;Gehalt;2.000,00',
+      '16.04.2026;Buch;-12,5',
+      '17.04.2026;Laptop;-1.234',
+    ].join('\n');
+
+    test('German-style CSV: semicolons, DD.MM.YYYY, 1.234,56', () => {
+      const { transactions, warnings, detected } = parseGenericCSVDetailed(GERMAN);
+      expect(transactions.map((t) => [t.date, t.description, t.amount])).toEqual([
+        ['2026-04-03', 'Miete', -1234.56],
+        ['2026-04-05', 'Kaffee', -4.5],
+        ['2026-04-15', 'Gehalt', 2000],
+        ['2026-04-16', 'Buch', -12.5],
+        ['2026-04-17', 'Laptop', -1234],
+      ]);
+      expect(warnings).toEqual([]);
+      expect(detected).toEqual({ decimal: ',', decimalSource: 'detected', dateOrder: 'dmy', dateOrderSource: 'detected' });
+    });
+
+    test('decimal comma in a comma-delimited file (quoted cells), currency in any position', () => {
+      const csv = [
+        'Date,Description,Amount',
+        '2026-04-03,Rent,"-1.234,56 €"',
+        '2026-04-05,Coffee,"12,50-"',
+        '2026-04-06,Refund,"EUR 1 234,00"',
+      ].join('\n');
+      expect(parseGenericCSV(csv).map((t) => t.amount)).toEqual([-1234.56, -12.5, 1234]);
+    });
+
+    test('UK-style CSV: DD/MM/YYYY, £1,234.56', () => {
+      const csv = [
+        'Date,Description,Amount',
+        '03/04/2026,Rent,"-£1,234.56"',
+        '05/04/2026,Coffee,-£4.50',
+        '25/04/2026,Salary,"£2,000.00"',
+      ].join('\n');
+      const { transactions, warnings, detected } = parseGenericCSVDetailed(csv);
+      expect(transactions.map((t) => [t.date, t.amount])).toEqual([
+        ['2026-04-03', -1234.56],
+        ['2026-04-05', -4.5],
+        ['2026-04-25', 2000],
+      ]);
+      expect(warnings).toEqual([]);
+      expect(detected.dateOrder).toBe('dmy');
+      expect(detected.decimal).toBe('.');
+    });
+
+    test('one day-first row makes every row day-first, not just that row', () => {
+      const csv = [
+        'Date,Description,Amount',
+        '03/04/2026,A,-1.00',
+        '13/04/2026,B,-2.00',
+        '05/04/2026,C,-3.00',
+      ].join('\n');
+      expect(parseGenericCSV(csv).map((t) => t.date)).toEqual(['2026-04-03', '2026-04-13', '2026-04-05']);
+    });
+
+    test('Swiss apostrophe grouping', () => {
+      const csv = ['Date,Description,Amount', "2026-04-03,Miete,-1'234.56", "2026-04-04,Lohn,CHF 5'000.00"].join('\n');
+      expect(parseGenericCSV(csv).map((t) => t.amount)).toEqual([-1234.56, 5000]);
+    });
+
+    test('decimal comma in debit/credit columns', () => {
+      const csv = [
+        'Date;Description;Debit;Credit',
+        '13.04.2026;Miete;1.234,56;',
+        '14.04.2026;Gehalt;;2.000,00',
+      ].join('\n');
+      expect(parseGenericCSV(csv).map((t) => [t.date, t.amount])).toEqual([
+        ['2026-04-13', -1234.56],
+        ['2026-04-14', 2000],
+      ]);
+    });
+
+    test('all-ambiguous dates: month-first is kept, with a warning; dateOrder overrides', () => {
+      const csv = [
+        'Date,Description,Amount',
+        '03/04/2026,A,-1.00',
+        '05/06/2026,B,-2.00',
+      ].join('\n');
+
+      const assumed = parseGenericCSVDetailed(csv);
+      expect(assumed.transactions.map((t) => t.date)).toEqual(['2026-03-04', '2026-05-06']);
+      expect(assumed.detected.dateOrderSource).toBe('assumed');
+      expect(assumed.warnings).toHaveLength(1);
+      expect(assumed.warnings[0]).toContain('Date order is ambiguous');
+      expect(assumed.warnings[0]).toContain('dateOrder');
+
+      const dmy = parseGenericCSVDetailed(csv, { dateOrder: 'dmy' });
+      expect(dmy.transactions.map((t) => t.date)).toEqual(['2026-04-03', '2026-06-05']);
+      expect(dmy.warnings).toEqual([]);
+      expect(dmy.detected.dateOrderSource).toBe('option');
+
+      const mdy = parseGenericCSVDetailed(csv, { dateOrder: 'mdy' });
+      expect(mdy.transactions.map((t) => t.date)).toEqual(['2026-03-04', '2026-05-06']);
+      expect(mdy.warnings).toEqual([]);
+    });
+
+    test('contradictory dates fail the whole file', () => {
+      const csv = [
+        'Date,Description,Amount',
+        '13/04/2026,A,-1.00',
+        '04/13/2026,B,-2.00',
+      ].join('\n');
+      expect(() => parseGenericCSV(csv)).toThrow('Dates in this file are inconsistent');
+    });
+
+    test('a dateOrder override the file contradicts fails', () => {
+      const csv = ['Date,Description,Amount', '13/04/2026,A,-1.00'].join('\n');
+      expect(() => parseGenericCSV(csv, { dateOrder: 'mdy' })).toThrow('cannot be read that way');
+    });
+
+    test('contradictory number formats fail the whole file; decimal overrides', () => {
+      const csv = [
+        'Date,Description,Amount',
+        '2026-04-03,A,"-1.234,56"',
+        '2026-04-04,B,"-1,234.56"',
+      ].join('\n');
+      expect(() => parseGenericCSV(csv)).toThrow('mix number formats');
+
+      // Forced: the row in the other format is left out and reported, never misread.
+      const forced = parseGenericCSVDetailed(csv, { decimal: ',' });
+      expect(forced.transactions.map((t) => t.amount)).toEqual([-1234.56]);
+      expect(forced.warnings).toHaveLength(1);
+      expect(forced.warnings[0]).toContain('1 row was left out');
+      expect(forced.warnings[0]).toContain('-1,234.56');
+    });
+
+    test('"1.234" with nothing to settle it keeps the decimal point but warns; decimal overrides', () => {
+      const csv = ['Date,Description,Amount', '2026-04-03,A,-1.234', '2026-04-04,B,-50'].join('\n');
+      const assumed = parseGenericCSVDetailed(csv);
+      expect(assumed.transactions.map((t) => t.amount)).toEqual([-1.234, -50]);
+      expect(assumed.warnings).toHaveLength(1);
+      expect(assumed.warnings[0]).toContain('Number format is ambiguous');
+
+      const comma = parseGenericCSVDetailed(csv, { decimal: ',' });
+      expect(comma.transactions.map((t) => t.amount)).toEqual([-1234, -50]);
+      expect(comma.warnings).toEqual([]);
+    });
+
+    test('a numeric-looking amount that cannot be read is left out with a warning', () => {
+      const csv = [
+        'Date,Description,Amount',
+        '2026-04-03,A,-10.00',
+        '2026-04-04,B,12.34.56',
+        '2026-04-05,C,',
+        '2026-04-06,D,n/a',
+      ].join('\n');
+      const { transactions, warnings } = parseGenericCSVDetailed(csv);
+      expect(transactions.map((t) => t.description)).toEqual(['A']);
+      expect(warnings).toEqual(['1 row was left out because the amount could not be read ("12.34.56").']);
+    });
+
+    test('a date that cannot be read is kept as written, with a warning', () => {
+      const csv = ['Date,Description,Amount', '4 Mar 2026,A,-10.00'].join('\n');
+      const { transactions, warnings } = parseGenericCSVDetailed(csv);
+      expect(transactions[0].date).toBe('4 Mar 2026');
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain('date that could not be read');
+    });
+  });
+
+  describe('US files are unchanged', () => {
+    test('MM/DD/YYYY with a day over 12: month-first, no warnings', () => {
+      const csv = [
+        'Date,Description,Amount',
+        '03/04/2026,Rent,"-1,234.56"',
+        '03/15/2026,Paycheck,"$2,000.00"',
+        '03/16/2026,Refund,(45.00)',
+        '03/17/2026,Bonus,"1,234"',
+        '3/5/2026,Coffee,-4.50',
+      ].join('\n');
+      const { transactions, warnings, detected } = parseGenericCSVDetailed(csv);
+      expect(transactions.map((t) => [t.date, t.amount])).toEqual([
+        ['2026-03-04', -1234.56],
+        ['2026-03-15', 2000],
+        ['2026-03-16', -45],
+        ['2026-03-17', 1234],
+        ['2026-03-05', -4.5],
+      ]);
+      expect(warnings).toEqual([]);
+      expect(detected).toEqual({ decimal: '.', decimalSource: 'detected', dateOrder: 'mdy', dateOrderSource: 'detected' });
+    });
+
+    test('whole-dollar thousands ("1,234") with no decimals anywhere are thousands, silently', () => {
+      const csv = ['Date,Description,Amount', '2026-03-04,Rent,"-1,234"', '2026-03-05,Coffee,-5'].join('\n');
+      const { transactions, warnings } = parseGenericCSVDetailed(csv);
+      expect(transactions.map((t) => t.amount)).toEqual([-1234, -5]);
+      expect(warnings).toEqual([]);
+    });
+
+    test('ISO dates raise no date-order warning', () => {
+      const csv = ['Date,Description,Amount', '2026-03-04,Rent,-10.00'].join('\n');
+      expect(parseGenericCSVDetailed(csv).warnings).toEqual([]);
+    });
   });
 });

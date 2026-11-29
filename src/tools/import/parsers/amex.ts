@@ -1,5 +1,7 @@
 import { parse } from 'csv-parse/sync';
 import type { ParsedTransaction } from './chase.js';
+import { parseAmount } from './amount.js';
+import { looksNumeric, unreadableAmounts, type ParseReport } from './report.js';
 
 /**
  * Parse an American Express CSV.
@@ -11,6 +13,11 @@ import type { ParsedTransaction } from './chase.js';
  * We NEGATE amounts so that negative = expense in our internal convention.
  */
 export function parseAmexCSV(content: string): ParsedTransaction[] {
+  return parseAmexCSVDetailed(content).transactions;
+}
+
+/** `parseAmexCSV` plus warnings about rows it had to leave out. Amex is a US format: month-first dates, decimal point. */
+export function parseAmexCSVDetailed(content: string): ParseReport {
   const records = parse(content, {
     columns: true,
     skip_empty_lines: true,
@@ -19,6 +26,7 @@ export function parseAmexCSV(content: string): ParsedTransaction[] {
   }) as Record<string, string>[];
 
   const transactions: ParsedTransaction[] = [];
+  const unreadable = unreadableAmounts();
 
   for (const row of records) {
     const rawDate = row['Date'] ?? '';
@@ -30,9 +38,10 @@ export function parseAmexCSV(content: string): ParsedTransaction[] {
     }
 
     const date = normalizeDate(rawDate);
-    const amount = parseFloat(rawAmount);
+    const amount = parseAmount(rawAmount);
 
     if (isNaN(amount)) {
+      if (looksNumeric(rawAmount)) unreadable.add(rawAmount);
       continue;
     }
 
@@ -45,7 +54,9 @@ export function parseAmexCSV(content: string): ParsedTransaction[] {
     });
   }
 
-  return transactions;
+  const warnings: string[] = [];
+  unreadable.flush(warnings);
+  return { transactions, warnings, detected: { decimal: '.', decimalSource: 'default', dateOrder: 'mdy', dateOrderSource: 'none' } };
 }
 
 /**

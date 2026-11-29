@@ -279,6 +279,20 @@ export function ImportStatementDialog({
       {/* Parse preview */}
       {preview && parsed && (
         <div className="space-y-4">
+          {/* Parser warnings (ambiguous date order / number format, rows left out) — shown before commit. */}
+          {preview.warnings.length > 0 && (
+            <div
+              role="alert"
+              className="border border-yellow/40 bg-yellow/10 rounded-md px-3 py-2 text-sm text-text space-y-1"
+            >
+              {preview.warnings.map((warning, i) => (
+                <p key={i}>
+                  <span className="font-medium">Check before importing:</span> {warning}
+                </p>
+              ))}
+            </div>
+          )}
+
           <div className="grid grid-cols-2 gap-3 text-sm">
             <div className="bg-surface-raised border border-border rounded-md px-3 py-2">
               <div className="text-xs text-text-muted uppercase tracking-wide">Bank / format</div>

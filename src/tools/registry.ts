@@ -90,6 +90,9 @@ Import transactions from a CSV file into the local database.
 - Automatically detects column mapping for common bank formats
 - Deduplicates against existing transactions in the database
 - Returns count of imported vs skipped transactions
+- Number format (1,234.56 vs 1.234,56) and date order (month-first vs day-first) are detected per file
+- If a file is refused because its dates could be read either way (e.g. 03/04/2026), do NOT guess: ask the user whether the file is month-first or day-first, then call again with dateOrder ('mdy' or 'dmy')
+- Relay any warnings in the result to the user
 `.trim();
 
 const CATEGORIZE_DESCRIPTION = `

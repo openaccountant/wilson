@@ -82,4 +82,9 @@ describe('parseAmexCSV', () => {
     const txns = parseAmexCSV(csv);
     expect(txns).toHaveLength(0);
   });
+
+  test('reads thousands separators through the shared amount parser', () => {
+    const csv = ['Date,Description,Amount', '01/15/2026,FLIGHT,"1,234.56"'].join('\n');
+    expect(parseAmexCSV(csv).map((t) => t.amount)).toEqual([-1234.56]);
+  });
 });
