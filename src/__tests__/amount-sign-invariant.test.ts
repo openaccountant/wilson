@@ -257,7 +257,9 @@ describe('NN-07 amount sign: negative = expense, positive = income/credit, for e
   test('every parser file in src/tools/import/parsers/ has a sign case here (new importers cannot skip NN-07)', () => {
     const dir = join(import.meta.dir, '..', 'tools', 'import', 'parsers');
     const files = readdirSync(dir).filter((f) => f.endsWith('.ts') && !f.endsWith('.d.ts'));
-    const covered = new Set([...CASES.map((c) => c.file), 'amount.ts']);
+    // Not importers: date.ts reads dates only, and report.ts holds the parse-report types and the unreadable-value
+    // log (#238). Neither produces an amount; the parsers that use them have their sign cases above.
+    const covered = new Set([...CASES.map((c) => c.file), 'amount.ts', 'date.ts', 'report.ts']);
     const missing = files.filter((f) => !covered.has(f));
     expect(missing).toEqual([]);
   });
