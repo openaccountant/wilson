@@ -1,5 +1,5 @@
 import { describe, expect, test, beforeAll, afterAll, setDefaultTimeout } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -22,8 +22,8 @@ beforeAll(() => {
 });
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-function hook(tool_name: string, tool_input: Record<string, unknown>, env: Record<string, string> = {}) {
-  const r = Bun.spawnSync(['node', HOOK], {
+function hook(tool_name: string, tool_input: Record<string, unknown>, env: Record<string, string> = {}, script = HOOK) {
+  const r = Bun.spawnSync(['node', script], {
     stdin: Buffer.from(JSON.stringify({ tool_name, tool_input })),
     env: { ...process.env, FT_SANDBOX_JSON: sandboxJson, ...env },
     stderr: 'pipe',
@@ -34,6 +34,18 @@ const bash = (command: string, env?: Record<string, string>) => hook('Bash', { c
 
 describe('first-timer guard hook', () => {
   setDefaultTimeout(30_000); // each test spawns ~15 hook processes
+
+  // The hook once decided "am I the main script?" by comparing import.meta.url with `file://${argv[1]}`. That is
+  // never equal on Windows or for a path with a space, so the hook exited 0 without checking: everything allowed.
+  test('still blocks when the hook file sits in a folder with a space in its name', () => {
+    const spaced = join(dir, 'with space');
+    mkdirSync(spaced, { recursive: true });
+    const copy = join(spaced, 'first-timer-guard.mjs');
+    copyFileSync(HOOK, copy);
+    expect(hook('Bash', { command: 'cat CLAUDE.md' }, {}, copy).code).toBe(2);
+    expect(hook('Read', { file_path: '/etc/passwd' }, {}, copy).code).toBe(2);
+    expect(hook('Bash', { command: `${AB} snapshot -i` }, {}, copy).code).toBe(0);
+  });
   test('allows a person\'s browser actions on the sandbox port', () => {
     for (const c of [
       `${AB} open http://localhost:51234`,

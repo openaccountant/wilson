@@ -3,7 +3,8 @@
 //         network, cookies, storage, headers, CDP, WebMCP or batch), only on localhost; plus `curl -sI` to localhost.
 //   Read: only the agent's own screenshots and downloads under /private/tmp/claude-501/first-timer/.
 // Anything else exits 2 (blocked) with the reason on stderr. Tested by src/__tests__/first-timer-guard.test.ts.
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 export const FT_ROOT = '/private/tmp/claude-501/first-timer';
 const AB = 'e2e/node_modules/.bin/agent-browser';
@@ -85,7 +86,18 @@ export function check(tool_name, tool_input) {
   return ok(args) ? null : `agent-browser ${sub}: arguments not allowed (${args.join(' ').slice(0, 120)}).`;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+// Run as the hook (not imported by a test)? Compared as real paths: `file://${argv[1]}` never equals import.meta.url
+// on Windows (file:///D:/... vs D:\...) or for a path that needs percent-encoding (a space), and the hook then
+// exited 0 without checking anything, allowing every call.
+function isMain() {
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
+  } catch {
+    return false;
+  }
+}
+
+if (isMain()) {
   const { tool_name, tool_input } = JSON.parse(readFileSync(0, 'utf8'));
   const why = check(tool_name, tool_input);
   if (why) {
