@@ -179,7 +179,7 @@ function hasOtherActiveAdmin(db: Database, id: number): boolean {
 }
 
 /** How a user lost the right to change data: deactivated, or moved to a role that cannot write. */
-export type WriteRevocation = 'deactivated' | 'demoted';
+export type WriteRevocation = 'deactivated' | 'demoted' | 'password_changed';
 
 type WriteRevokedListener = (db: Database, userId: number, why: WriteRevocation) => void;
 const writeRevokedListeners = new Set<WriteRevokedListener>();
@@ -312,43 +312,49 @@ export const MIN_PASSWORD_LENGTH = 8;
 
 const PASSWORD_CHANGE_MAX_FAILURES = 5;
 const PASSWORD_CHANGE_WINDOW_MS = 15 * 60 * 1000;
-/** Wrong-current-password attempts per user id (in memory; a restart clears it). Bounds guessing from a stolen session. */
-const passwordChangeFailures = new Map<number, { count: number; since: number }>();
+/**
+ * Current-password attempts per session token (in memory; a restart clears it). Keyed by the session, not
+ * the user: a stolen session gets five guesses and is then ended, and it cannot lock the owner's other
+ * sessions out of changing the password. Tokens are random, so one map serves every profile.
+ */
+const passwordChangeAttempts = new Map<string, { count: number; since: number }>();
 
 /** Clears the change-password throttle (tests). */
 export function resetPasswordChangeThrottle(): void {
-  passwordChangeFailures.clear();
+  passwordChangeAttempts.clear();
 }
 
-/** True while `userId` has used up its wrong-current-password attempts for the window. */
-export function isPasswordChangeLimited(userId: number): boolean {
-  const entry = passwordChangeFailures.get(userId);
-  if (!entry) return false;
-  if (Date.now() - entry.since > PASSWORD_CHANGE_WINDOW_MS) {
-    passwordChangeFailures.delete(userId);
-    return false;
-  }
-  return entry.count >= PASSWORD_CHANGE_MAX_FAILURES;
-}
-
-/** Verify the current password of `userId`, counting a miss against the throttle. */
+/**
+ * Verify the current password of `userId` for the session `token`. The attempt is counted before the
+ * awaited verify, so requests sent in parallel cannot all pass the limit check first. A session that uses
+ * up its attempts is signed out.
+ */
 export async function verifyCurrentPassword(
   db: Database,
   userId: number,
-  current: string
+  current: string,
+  token: string
 ): Promise<'ok' | 'wrong_password' | 'rate_limited' | 'inactive'> {
-  if (isPasswordChangeLimited(userId)) return 'rate_limited';
+  const now = Date.now();
+  for (const [key, e] of passwordChangeAttempts) {
+    if (now - e.since > PASSWORD_CHANGE_WINDOW_MS) passwordChangeAttempts.delete(key);
+  }
   const row = db.prepare('SELECT password_hash, is_active FROM dashboard_users WHERE id = @id')
     .get({ id: userId }) as { password_hash: string; is_active: number } | undefined;
   if (!row || !row.is_active) return 'inactive';
-  if (!(await Bun.password.verify(current, row.password_hash))) {
-    const entry = passwordChangeFailures.get(userId);
-    const fresh = !entry || Date.now() - entry.since > PASSWORD_CHANGE_WINDOW_MS;
-    passwordChangeFailures.set(userId, { count: fresh ? 1 : entry.count + 1, since: fresh ? Date.now() : entry.since });
-    return 'wrong_password';
+  const entry = passwordChangeAttempts.get(token) ?? { count: 0, since: now };
+  if (entry.count >= PASSWORD_CHANGE_MAX_FAILURES) {
+    revokeToken(db, token);
+    return 'rate_limited';
   }
-  passwordChangeFailures.delete(userId);
-  return 'ok';
+  entry.count += 1;
+  passwordChangeAttempts.set(token, entry);
+  if (await Bun.password.verify(current, row.password_hash)) {
+    passwordChangeAttempts.delete(token);
+    return 'ok';
+  }
+  if (entry.count >= PASSWORD_CHANGE_MAX_FAILURES) revokeToken(db, token);
+  return 'wrong_password';
 }
 
 /**
@@ -364,6 +370,8 @@ export function applyPasswordChange(db: Database, userId: number, newHash: strin
     revokeGrantsForUser(db, userId);
     expirePendingOperationsForUser(db, userId, 'password_changed');
   })();
+  // A stolen session may have a chat run in flight or 'allow-session' approvals: end both with it.
+  notifyWriteRevoked(db, userId, 'password_changed');
 }
 
 export function revokeToken(db: Database, token: string): void {

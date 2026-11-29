@@ -56,13 +56,24 @@ describe('POST /api/auth/password', () => {
     expect(await verifyLogin(db, 'owner', 'oldpassword1')).not.toBeNull();
   });
 
-  test('is rate limited after repeated wrong current passwords, even for the right one', async () => {
+  test('five wrong passwords end that session only; another session can still change the password', async () => {
     const a = (await verifyLogin(db, 'owner', 'oldpassword1'))!.token;
+    const b = (await verifyLogin(db, 'owner', 'oldpassword1'))!.token;
     for (let i = 0; i < 5; i++) {
       expect((await post(a, { currentPassword: 'wrong-pass', newPassword: 'newpassword2' })).status).toBe(403);
     }
-    expect((await post(a, { currentPassword: 'oldpassword1', newPassword: 'newpassword2' })).status).toBe(429);
-    expect(await verifyLogin(db, 'owner', 'newpassword2')).toBeNull();
+    expect(validateToken(db, a)).toBeNull();
+    expect((await post(a, { currentPassword: 'oldpassword1', newPassword: 'newpassword2' })).status).toBe(401);
+    expect((await post(b, { currentPassword: 'oldpassword1', newPassword: 'newpassword2' })).status).toBe(200);
+  });
+
+  test('parallel wrong guesses cannot exceed the limit', async () => {
+    const a = (await verifyLogin(db, 'owner', 'oldpassword1'))!.token;
+    const statuses = await Promise.all(
+      Array.from({ length: 20 }, () => post(a, { currentPassword: 'wrong-pass', newPassword: 'newpassword2' }).then((r) => r.status))
+    );
+    expect(statuses.filter((s) => s === 403).length).toBeLessThanOrEqual(5);
+    expect(validateToken(db, a)).toBeNull();
   });
 
   test('requires a login, and a valid body', async () => {

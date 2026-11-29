@@ -707,9 +707,9 @@ export async function startDashboardServer(db: Database, preferredPort?: number,
             return Response.json({ error: 'New password must differ from the current one.' }, { status: 400, headers });
           }
           const userId = currentUser.id;
-          const checked = await verifyCurrentPassword(activeDb, userId, body.currentPassword);
+          const checked = await verifyCurrentPassword(activeDb, userId, body.currentPassword, bearerToken);
           if (checked === 'rate_limited') {
-            return Response.json({ error: 'Too many wrong passwords. Try again in a few minutes.' }, { status: 429, headers });
+            return Response.json({ error: 'Too many wrong passwords. This session was signed out; sign in again.' }, { status: 429, headers });
           }
           if (checked === 'inactive') return unauthorized();
           if (checked === 'wrong_password') {
