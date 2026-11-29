@@ -863,6 +863,8 @@ function ModelsSection() {
   // Machine-level capability: every row carries the same probe result.
   const webgpu = data?.tasks.some((t) => t.webgpu) ?? false;
   const chatModelName = data?.tasks.find((t) => t.task === 'chat')?.modelName ?? null;
+  // Held here (above the loading early-return) so a save's refetch doesn't remount the disclosure closed.
+  const [advancedOpen, setAdvancedOpen] = useState(false);
 
   async function handleSave(task: string, model: string | null) {
     await api('/api/models', {
@@ -875,6 +877,9 @@ function ModelsSection() {
   const tasks = data?.tasks ?? [];
   const mainRows = tasks.filter((t) => !isAdvancedTask(t.task));
   const advancedRows = tasks.filter((t) => isAdvancedTask(t.task));
+  const advancedWarnings = advancedRows.filter(
+    (t) => t.inUse && availabilityHint(t.availability, t.model, canOverride),
+  ).length;
   const renderRow = (row: ModelTaskRow) => (
     <ModelRow
       key={row.task}
@@ -909,8 +914,15 @@ function ModelsSection() {
         <div className="space-y-1.5">
           {mainRows.map(renderRow)}
         </div>
-        <details className="group">
-          <summary className="text-xs text-text-secondary cursor-pointer select-none">Advanced</summary>
+        <details className="group" open={advancedOpen} onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}>
+          <summary className="text-xs text-text-secondary cursor-pointer select-none">
+            Advanced
+            {advancedWarnings > 0 && (
+              <span className="ml-2 text-[10px] uppercase tracking-wide font-medium px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-500">
+                {advancedWarnings} model missing
+              </span>
+            )}
+          </summary>
           <div className="space-y-1.5 mt-2">
             {advancedRows.map(renderRow)}
             <span

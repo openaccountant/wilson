@@ -78,7 +78,7 @@ export function taskDescription(task: string): string {
     case 'entity-classification':
       return 'Works out which business or person a transaction belongs to.';
     case 'embeddings':
-      return 'Finds similar transactions by meaning.';
+      return 'Not used yet. Will find similar transactions by meaning once a feature needs it.';
     default:
       return '';
   }
