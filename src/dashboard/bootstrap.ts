@@ -15,8 +15,8 @@
  *       (mode 0600). The log names the file, never the password: home-lab log
  *       stacks (Portainer, Loki, Synology Log Center) keep and display logs.
  *       The first successful dashboard login deletes the file
- *       (consumeInitialAdminPasswordFile). There is no forced password change:
- *       the auth layer has no change-password route yet.
+ *       (consumeInitialAdminPasswordFile). Settings -> Users -> "Change my password"
+ *       (POST /api/auth/password) replaces it; there is no forced change on first sign-in.
  *   WILSON_ADMIN_USERNAME defaults to "admin". Once any user exists they never
  *   create an account or reset a password; the one thing they still do is turn
  *   login back ON for a network bind (WILSON_DASHBOARD_HOST) that has an active

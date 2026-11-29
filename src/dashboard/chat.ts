@@ -597,7 +597,7 @@ export function stopChatForKillSwitch(): boolean {
 // same session is asked again; dropping them only ever costs a re-ask. Other users' approvals are theirs (#172).
 onWriteRevoked((db, userId, why) => {
   if (db === chatDb) agentRunner?.clearSessionApprovals(userId);
-  if (why === 'deactivated') cancelChatRunForUser(db, userId);
+  if (why === 'deactivated' || why === 'password_changed') cancelChatRunForUser(db, userId);
   else revokeChatWritesForUser(db, userId);
 });
 
