@@ -23,62 +23,22 @@ import {
   categoryPickerValue,
   categoryPatchBody,
   accountPatchBody,
+  isSavedCell,
+  savedAnnouncement,
+  SAVED_NOTICE_MS,
   type PickerOption,
+  type SavedCell,
   type WriteAuthStatus,
 } from '@/lib/transactionEditing';
+import { BadgeSlot, PickerSaveStatus } from '@/components/TransactionCellStatus';
 import { categoryChoices, matchesCategoryFilter, UNCATEGORIZED_LABEL } from '@/lib/categoryOptions';
 import type { Transaction, Entity, CategoryRow, Account } from '@/types';
-
-/** Confidence at or above which the categorize tool auto-assigns (src/tools/categorize). */
-const CONFIDENCE_REVIEW_THRESHOLD = 0.7;
-
-/**
- * The badge's slot is always rendered at one width (wider than "verified", the widest badge), so the Category column
- * is the same width whether or not any row shows a badge, and rows line up at every width (#186).
- */
-function BadgeSlot({ tx }: { tx: Transaction }) {
-  return (
-    <span className="inline-flex w-16 shrink-0" data-badge-slot>
-      <ConfidenceBadge tx={tx} />
-    </span>
-  );
-}
-
-function ConfidenceBadge({ tx }: { tx: Transaction }) {
-  if (tx.user_verified) {
-    return (
-      <span
-        title="Verified by you"
-        className="inline-block whitespace-nowrap text-[10px] px-1.5 py-0.5 rounded border border-green/40 bg-green/10 text-green"
-      >
-        verified
-      </span>
-    );
-  }
-  if (tx.category_confidence == null) return null;
-  const low = tx.category_confidence < CONFIDENCE_REVIEW_THRESHOLD;
-  return (
-    <span
-      title={
-        low
-          ? 'Low model confidence \u2014 worth reviewing'
-          : 'Model confidence'
-      }
-      className={`inline-block whitespace-nowrap text-[10px] px-1.5 py-0.5 rounded border font-mono ${
-        low
-          ? 'border-yellow/40 bg-yellow/10 text-yellow'
-          : 'border-border bg-border-muted/60 text-text-muted'
-      }`}
-    >
-      {Math.round(tx.category_confidence * 100)}%
-    </span>
-  );
-}
 
 /**
  * One inline picker cell (a writer's human edit, sent straight to PATCH /api/transactions/:id; NN-03 covers agent
  * mutations only, so no approval card). The select is controlled by the row's value, so a failed save reverts on
- * its own: `onSaved` (the refetch) fires only on success.
+ * its own: `onSaved` (the refetch) fires only on success. `saved` comes back down from the tab once it has, and
+ * the cell says "Saved" for a few seconds (#204).
  */
 function RowPicker({
   txId,
@@ -88,6 +48,7 @@ function RowPicker({
   emptyDisabled,
   label,
   body,
+  saved,
   onSaved,
   maxWidth = 'max-w-[140px]',
 }: {
@@ -100,7 +61,9 @@ function RowPicker({
   emptyDisabled?: boolean;
   label: string;
   body: (value: string) => Record<string, unknown>;
-  onSaved: () => void;
+  /** This cell's edit just saved (`isSavedCell`). */
+  saved: boolean;
+  onSaved: (cell: SavedCell) => void;
   maxWidth?: string;
 }) {
   const [saving, setSaving] = useState(false);
@@ -114,7 +77,8 @@ function RowPicker({
         method: 'PATCH',
         body: JSON.stringify(body(next)),
       });
-      onSaved();
+      const choice = next === '' ? emptyLabel : options.find((o) => o.value === next)?.label ?? next;
+      onSaved({ txId, field: label, choice });
     } catch (err) {
       // Offline (or otherwise failed) edits surface an explicit state instead of failing silently.
       setSaveError(classifyWriteError(err));
@@ -130,7 +94,9 @@ function RowPicker({
         aria-label={label}
         onChange={(e) => handleChange(e.target.value)}
         disabled={saving}
-        className={`bg-transparent border border-transparent hover:border-border rounded px-1 py-0.5 min-h-6 min-w-24 text-xs text-text-secondary cursor-pointer focus:outline-none focus:border-green disabled:opacity-50 w-full ${maxWidth}`}
+        aria-busy={saving || undefined}
+        // A resting border, so the cell reads as a control and not as plain text with an arrow (#204).
+        className={`bg-transparent border border-border hover:border-text-muted rounded px-1 py-0.5 min-h-6 min-w-24 text-xs text-text-secondary cursor-pointer focus:outline-none focus:border-green disabled:opacity-50 w-full ${maxWidth}`}
       >
         {(value === '' || !emptyDisabled) && (
           <option value="" disabled={emptyDisabled}>
@@ -143,14 +109,7 @@ function RowPicker({
           </option>
         ))}
       </select>
-      {saveError === 'requires-connection' && (
-        <span className="text-[10px] leading-tight text-amber-500">
-          Requires connection — change not saved
-        </span>
-      )}
-      {saveError === 'failed' && (
-        <span className="text-[10px] leading-tight text-red">Save failed</span>
-      )}
+      <PickerSaveStatus saved={saved && !saving} error={saveError} />
     </div>
   );
 }
@@ -159,12 +118,14 @@ function EntityCell({
   tx,
   entities,
   canEdit,
+  savedCell,
   onSaved,
 }: {
   tx: Transaction;
   entities: Entity[];
   canEdit: boolean;
-  onSaved: () => void;
+  savedCell: SavedCell | null;
+  onSaved: (cell: SavedCell) => void;
 }) {
   if (entities.length <= 1 || !canEdit) {
     const entity = entities.find((e) => e.id === tx.entity_id);
@@ -180,6 +141,7 @@ function EntityCell({
       emptyLabel="--"
       label="Entity"
       body={(v) => ({ entity_id: v === '' ? null : Number(v) })}
+      saved={isSavedCell(savedCell, tx.id, 'Entity')}
       onSaved={onSaved}
       maxWidth="max-w-[120px]"
     />
@@ -214,6 +176,7 @@ function TxRow({
   entities,
   accounts,
   editing,
+  savedCell,
   onSaved,
   score,
   highlighted,
@@ -222,8 +185,10 @@ function TxRow({
   entities: Entity[];
   accounts: Account[];
   editing: RowEditing | null;
-  /** A picker saved: refetch the rows. */
-  onSaved: () => void;
+  /** The cell whose edit just saved, when it is one of this row's. */
+  savedCell: SavedCell | null;
+  /** A picker saved: refetch the rows and mark the cell. */
+  onSaved: (cell: SavedCell) => void;
   /** Cosine similarity in [-1, 1] — present only on semantic matches. */
   score?: number;
   /** The row a drill-down 'Open in Transactions' link pointed at (URL `txn`), or one an agent asked to show (`open_transaction`). */
@@ -286,6 +251,7 @@ function TxRow({
               emptyLabel={UNCATEGORIZED_LABEL}
               label="Category"
               body={categoryPatchBody}
+              saved={isSavedCell(savedCell, tx.id, 'Category')}
               onSaved={onSaved}
             />
             <BadgeSlot tx={tx} />
@@ -316,6 +282,7 @@ function TxRow({
             emptyLabel={tx.account_name ? `-- (${tx.account_name})` : '--'}
             label="Account"
             body={accountPatchBody}
+            saved={isSavedCell(savedCell, tx.id, 'Account')}
             onSaved={onSaved}
           />
         ) : (
@@ -324,7 +291,7 @@ function TxRow({
       </td>
       {entities.length > 1 && (
         <td className="px-2 sm:px-4 py-3">
-          <EntityCell tx={tx} entities={entities} canEdit={editing != null} onSaved={onSaved} />
+          <EntityCell tx={tx} entities={entities} canEdit={editing != null} savedCell={savedCell} onSaved={onSaved} />
         </td>
       )}
     </tr>
@@ -550,13 +517,22 @@ export function TransactionsTab() {
     return () => clearTimeout(timer);
   }, [highlightedId]);
 
+  // The cell whose inline edit just saved (#204): its picker says "Saved" and the live region announces it, briefly.
+  const [savedCell, setSavedCell] = useState<SavedCell | null>(null);
+  useEffect(() => {
+    if (!savedCell) return;
+    const timer = setTimeout(() => setSavedCell((cur) => (cur === savedCell ? null : cur)), SAVED_NOTICE_MS);
+    return () => clearTimeout(timer);
+  }, [savedCell]);
+
   usePageContext('transactions', {
     filters: { search, ...(categoryFilter ? { category: categoryFilter } : {}) },
     selection: { transactionId: highlightedId },
     visibleRows: shownIds.size,
   });
 
-  function handleRowSaved() {
+  function handleRowSaved(cell: SavedCell) {
+    setSavedCell(cell);
     refetch();
     // Semantic rows may not be on the loaded page — refresh them too so the
     // edited cell reflects the update.
@@ -749,6 +725,11 @@ export function TransactionsTab() {
         )}
       </div>
 
+      {/* Announces an inline edit (#204). Always mounted and outside the table, which a save's refetch replaces. */}
+      <div role="status" aria-live="polite" className="sr-only" data-testid="row-saved-status">
+        {savedAnnouncement(savedCell)}
+      </div>
+
       {/* Scrollable table area */}
       <div className="flex-1 overflow-y-auto px-3 sm:px-6 py-4 min-h-0">
         {loading && (
@@ -798,6 +779,7 @@ export function TransactionsTab() {
                         entities={entities}
                         accounts={accounts}
                         editing={editing}
+                        savedCell={savedCell?.txId === tx.id ? savedCell : null}
                         onSaved={handleRowSaved}
                         score={tx.score}
                         highlighted={tx.id === highlightedId}
@@ -862,6 +844,7 @@ export function TransactionsTab() {
                     entities={entities}
                     accounts={accounts}
                     editing={editing}
+                    savedCell={savedCell?.txId === tx.id ? savedCell : null}
                     onSaved={handleRowSaved}
                     highlighted={tx.id === highlightId || tx.id === highlightedId}
                   />

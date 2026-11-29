@@ -124,3 +124,52 @@ export function categoryPatchBody(category: string): { category: string; user_ve
 export function accountPatchBody(value: string): { account_id: number | null } {
   return { account_id: value === '' ? null : Number(value) };
 }
+
+// ── Row edit feedback (#204) ────────────────────────────────────────────────
+
+/** Confidence at or above which the categorize tool auto-assigns (src/tools/categorize). */
+export const CONFIDENCE_REVIEW_THRESHOLD = 0.7;
+
+/** Why a row says "verified": the category picker sets the flag (`categoryPatchBody`), and categorize only fills empty categories. */
+export const VERIFIED_BADGE_TOOLTIP = 'You picked this category, so automatic categorization won’t change it.';
+
+/** What a row's category badge shows and how it explains itself; null when the row has neither a verified flag nor a confidence. */
+export interface CategoryBadgeModel {
+  kind: 'verified' | 'low-confidence' | 'confidence';
+  label: string;
+  tooltip: string;
+}
+
+export function categoryBadgeModel(tx: { user_verified?: number | boolean | null; category_confidence?: number | null }): CategoryBadgeModel | null {
+  if (tx.user_verified) return { kind: 'verified', label: 'verified', tooltip: VERIFIED_BADGE_TOOLTIP };
+  if (tx.category_confidence == null) return null;
+  const label = `${Math.round(tx.category_confidence * 100)}%`;
+  return tx.category_confidence < CONFIDENCE_REVIEW_THRESHOLD
+    ? { kind: 'low-confidence', label, tooltip: 'Low model confidence — worth reviewing' }
+    : { kind: 'confidence', label, tooltip: 'Model confidence in this category' };
+}
+
+/** How long a cell keeps saying "Saved" after its PATCH succeeded. */
+export const SAVED_NOTICE_MS = 4000;
+
+/**
+ * The cell whose inline edit just saved. Held by the tab, not the picker: a save refetches the rows, the table is
+ * replaced by its loading state meanwhile, and a picker's own state would be gone before anyone could read it.
+ */
+export interface SavedCell {
+  txId: number;
+  /** The picker's label: 'Category', 'Account' or 'Entity'. */
+  field: string;
+  /** The chosen option's text, so two saves in a row announce differently. */
+  choice: string;
+}
+
+export function isSavedCell(saved: SavedCell | null | undefined, txId: number, field: string): boolean {
+  return saved != null && saved.txId === txId && saved.field === field;
+}
+
+/** The text of the tab's polite live region: '' while nothing was just saved. */
+export function savedAnnouncement(saved: SavedCell | null | undefined): string {
+  if (!saved) return '';
+  return saved.choice ? `${saved.field} saved: ${saved.choice}` : `${saved.field} saved`;
+}

@@ -269,7 +269,7 @@ export const PATHS = [
         const sel = `main tbody tr[data-tx-id="${found.id}"] select[aria-label="Category"]`;
         await ab.must(['select', sel, 'Dining']);
         await waitFor(ab, `${CATEGORY_CELL}(document.querySelector('main tbody tr[data-tx-id="${found.id}"]')) === 'Dining'`, { what: `row ${found.id} shows Dining` });
-        await waitFor(ab, `document.querySelector('main tbody tr[data-tx-id="${found.id}"]')?.querySelector('[title="Verified by you"]') != null`, { what: `row ${found.id} verified badge` });
+        await waitFor(ab, `document.querySelector('main tbody tr[data-tx-id="${found.id}"]')?.querySelector('[data-testid="verified-badge"]') != null`, { what: `row ${found.id} verified badge` });
         await ab.must(['select', sel, found.cat]);
         await waitFor(ab, `${CATEGORY_CELL}(document.querySelector('main tbody tr[data-tx-id="${found.id}"]')) === ${JSON.stringify(found.cat)}`, { what: `row ${found.id} back to ${found.cat}` });
       });
