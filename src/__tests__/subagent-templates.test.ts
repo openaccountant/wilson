@@ -264,9 +264,13 @@ describe('compose: template (the default)', () => {
   });
 
   test('a template is deterministic: same result, same text', async () => {
+    // steps[].ms is a measured duration (0 on one run, 1 on the next): everything else must match.
+    const untimed = (out: Awaited<ReturnType<ReturnType<typeof rig>['run']>>) =>
+      JSON.parse(JSON.stringify(out, (key, value) => (key === 'ms' ? undefined : value)));
     const a = await rig(PNL).run('Give me a P&L for June');
     const b = await rig(PNL).run('Give me a P&L for June');
-    expect(a).toEqual(b);
+    expect(a.kind).toBe('answer');
+    expect(untimed(a)).toEqual(untimed(b));
   });
 
   test('data the template cannot render hands off (no-answer) instead of guessing', async () => {

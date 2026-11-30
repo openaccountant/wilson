@@ -158,7 +158,8 @@ describe('compression stays off the event loop', () => {
     expect(elapsed).toBeGreaterThan(50); // sanity: the job really was heavy
     expect(maxGap).toBeLessThan(elapsed / 4);
     expect(ticks).toBeGreaterThan(elapsed / 2 / 4); // at least a quarter of the expected ticks fired
-  });
+    // Every assertion above is relative to the measured time; a slow runner needs longer than the default 5 s.
+  }, 60_000);
 
   test('concurrent first requests for one asset share a single compression job', async () => {
     dir = mkdtempSync(join(tmpdir(), 'oa-assets-'));
