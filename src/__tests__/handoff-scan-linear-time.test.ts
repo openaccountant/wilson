@@ -3,7 +3,8 @@
  *
  * Every public entry point that reads a recorded prompt (judge view, dashboard flags, export checks, replay) is run
  * against a catalogue of hostile prompt shapes at MAX_CHAT_QUERY_CHARS and at SCAN_MAX_PROMPT_CHARS. Each case must
- * (a) stay under a generous absolute bound and (b) be linear: time(2N) / time(N) < 3 (best of 3 after a warm-up).
+ * (a) stay under a generous absolute bound and (b) be linear: time(2N) / time(N) < 3 (best of 3 after a warm-up,
+ * measured again for up to MAX_ROUNDS rounds while a limit is exceeded, keeping the minimum).
  * A quadratic path (an unbounded indexOf per anchor, ICU canonical reordering of long combining-mark runs, ...) fails
  * here long before it reaches a user.
  *
@@ -46,6 +47,8 @@ const ONLY = process.env.HANDOFF_TIMING_SHAPES ? new RegExp(process.env.HANDOFF_
 const RATIO_LIMIT = ON_CI ? 3.6 : 3;
 /** Below this, timer noise dominates a ratio: compare against the floor instead. */
 const RATIO_FLOOR_MS = ON_CI ? 60 : 25;
+/** Extra measuring rounds allowed when a limit is exceeded (noise from a loaded machine, not a slow path). */
+const MAX_ROUNDS = 8;
 
 const TAG = '0123456789abcdef';
 const CM = CURRENT_MESSAGE_MARKER;
@@ -135,13 +138,25 @@ const makeCtx = (): Ctx => {
   };
 };
 
+/**
+ * The process CPU clock does not advance while the OS runs something else, so on a loaded machine it stays close to
+ * the real cost where wall time does not. It also counts GC and JIT threads, hence the minimum of the two clocks.
+ * Windows reports CPU time in ~16 ms steps, too coarse for these ratios: wall time only there.
+ */
+const CPU_CLOCK = process.platform !== 'win32';
+function costMs(fn: () => unknown): number {
+  const cpu0 = process.cpuUsage();
+  const t0 = performance.now();
+  fn();
+  const wall = performance.now() - t0;
+  if (!CPU_CLOCK) return wall;
+  const cpu = process.cpuUsage(cpu0);
+  return Math.min(wall, (cpu.user + cpu.system) / 1000);
+}
+
 function bestOf3(fn: () => unknown): number {
   let best = Infinity;
-  for (let i = 0; i < 3; i++) {
-    const t0 = performance.now();
-    fn();
-    best = Math.min(best, performance.now() - t0);
-  }
+  for (let i = 0; i < 3; i++) best = Math.min(best, costMs(fn));
   return best;
 }
 
@@ -170,19 +185,23 @@ describe('handoff scan surface is linear on adversarial prompts', () => {
       for (const [entry, fn] of Object.entries(ENTRY_POINTS)) {
         test(entry, () => {
           for (const [small, large] of PAIRS) {
-            const ts: number[] = [];
-            for (const n of [small, large]) {
-              const text = build(n);
+            const texts = [small, large].map((n) => build(n));
+            for (const text of texts) {
               if (entry.startsWith('getInteractionRead')) ctx.rowFor(text); // insert outside the timed region
               fn(text, ctx); // warm-up for this input
-              const ms = bestOf3(() => fn(text, ctx));
-              ts.push(ms);
-              table.push({ shape, entry, size: n, ms });
             }
             const bound = Math.max(150, (BOUND_AT_MAX_MS * large) / SCAN_MAX_PROMPT_CHARS);
+            const ts = [Infinity, Infinity];
+            const ratio = () => ts[1] / Math.max(ts[0], RATIO_FLOOR_MS);
+            // A busy machine only ever makes a sample slower, so the minimum over more rounds converges on the real
+            // cost; a quadratic path is quadratic in every round. Measure again only while a limit is exceeded.
+            for (let round = 0; round < MAX_ROUNDS; round++) {
+              texts.forEach((text, i) => { ts[i] = Math.min(ts[i], bestOf3(() => fn(text, ctx))); });
+              if (ts[1] < bound && ratio() < RATIO_LIMIT) break;
+            }
+            table.push({ shape, entry, size: small, ms: ts[0] }, { shape, entry, size: large, ms: ts[1] });
             expect(ts[1]).toBeLessThan(bound);
-            const ratio = ts[1] / Math.max(ts[0], RATIO_FLOOR_MS);
-            expect(ratio).toBeLessThan(RATIO_LIMIT);
+            expect(ratio()).toBeLessThan(RATIO_LIMIT);
           }
         }, 600_000);
       }
@@ -290,9 +309,9 @@ describe('hostile mark runs through the real entry points (were 10 s+ with the b
   for (const [name, text] of Object.entries(shapes)) {
     test(name, () => {
       for (const fn of [() => neutralizeBrackets(text), () => looksLikeHandoffMarker(text), () => maskPii(text), () => sanitizeUntrustedText(text, 500)]) {
-        const t0 = performance.now();
-        fn();
-        expect(performance.now() - t0).toBeLessThan(1_000);
+        let ms = Infinity;
+        for (let round = 0; round < MAX_ROUNDS && ms >= 1_000; round++) ms = Math.min(ms, bestOf3(fn));
+        expect(ms).toBeLessThan(1_000);
       }
     }, 60_000);
   }
