@@ -14,13 +14,15 @@
  * classifies failures the same way for both backends.
  */
 
-import { toWorkerError, type ModelEngine, type ProgressCb } from './model-engine.js';
+import { modelIdentity, toWorkerError, type ModelEngine, type ProgressCb } from './model-engine.js';
 import { runSubagentOnPort } from './subagent-runner.js';
 import type { PortLike } from '../store/mirror-port-protocol.js';
+import type { CacheStats } from './model-cache.js';
 import {
   HYBRID_PROTOCOL_VERSION,
   createPendingTable,
   isWorkerToMain,
+  type BenchResult,
   type BundleAnswerResult,
   type CategorizeResult,
   type LoadResult,
@@ -35,7 +37,7 @@ import {
 } from './worker-protocol.js';
 
 export interface ModelBackend {
-  /** Idempotent. Tells the backend which model to run; a changed repo drops the loaded one. */
+  /** Idempotent. Tells the backend which model to run; a changed repo, revision or dtype drops the loaded one. */
   setModel(cfg: WorkerModelConfig): void;
   probe(): Promise<ProbeResult>;
   /** Load (or reuse) the model. `loadFresh` says whether this call initiated the load. */
@@ -54,9 +56,17 @@ export interface ModelBackend {
    * the worker itself failed (crash, timeout). Aborting `signal` cancels the run.
    */
   subagentRun(args: SubagentRunArgs, onStep?: (event: StepEvent) => void, signal?: AbortSignal): Promise<SubagentRunResult>;
+  /** Hub files in the model weight cache (specs/model-manager.md M4). */
+  cacheStats?(): Promise<ModelCacheStats>;
+  /** Delete a repo's cached files (all revisions, or one). */
+  cacheClear?(repo: string, revision?: string): Promise<{ removed: number }>;
+  /** M6 fixed-prompt benchmark; loads the model first when needed. */
+  bench?(onProgress?: ProgressCb): Promise<BenchResult>;
   /** Stop everything: terminate the worker and fail whatever is in flight. */
   dispose(): void;
 }
+
+export type ModelCacheStats = CacheStats & { persisted: boolean | null };
 
 /** The slice of a Web Worker the proxy uses. */
 export interface WorkerLike {
@@ -86,22 +96,26 @@ export function createInThreadBackend(engine: ModelEngine, origin: string): Mode
       throw toWorkerError(err);
     }
   };
-  let loadedRepo: string | null = null;
-  let repo: string | null = null;
+  // Keyed like the engine (repo, revision, dtype), so a same-repo update reads as not loaded.
+  let loadedKey: string | null = null;
+  let key: string | null = null;
   return {
     setModel: (cfg) => {
-      repo = cfg.repo;
+      key = modelIdentity(cfg);
       engine.setModel(cfg, origin);
     },
     probe: () => engine.probe(),
     load: async (onProgress) => {
       const result = await guard(() => engine.load(onProgress));
-      loadedRepo = repo;
+      loadedKey = key;
       return result;
     },
-    isLoaded: () => loadedRepo !== null && loadedRepo === repo,
+    isLoaded: () => loadedKey !== null && loadedKey === key,
     bundleAnswer: (query, bundleText, today) => guard(() => engine.bundleAnswer(query, bundleText, today)),
     categorize: (opts) => guard(() => engine.categorize(opts)),
+    cacheStats: () => guard(() => engine.cacheStats()),
+    cacheClear: (r, rev) => guard(() => engine.cacheClear(r, rev)),
+    bench: (onProgress) => guard(() => engine.bench(onProgress)),
     subagentRun: (args, onStep, signal) =>
       guard(() =>
         runSubagentOnPort({
@@ -125,7 +139,7 @@ export function createInThreadBackend(engine: ModelEngine, origin: string): Mode
 
 // ── Worker backend (production) ──────────────────────────────────────────
 
-export type RpcKind = 'probe' | 'load' | 'bundleAnswer' | 'categorize' | 'subagentRun';
+export type RpcKind = 'probe' | 'load' | 'bundleAnswer' | 'categorize' | 'subagentRun' | 'cacheStats' | 'cacheClear' | 'bench';
 
 /**
  * Per-call time budgets. For `load` the clock restarts on every progress
@@ -139,6 +153,10 @@ export const DEFAULT_RPC_TIMEOUT_MS: Record<RpcKind, number> = {
   // The run's own deadline is 30 s (measured from model-ready); this is the
   // backstop for a worker that stops answering, with headroom over it.
   subagentRun: 45_000,
+  cacheStats: 30_000,
+  cacheClear: 30_000,
+  // Includes a cold load; progress messages re-arm it like `load`, so only a stall times out.
+  bench: 180_000,
 };
 
 export interface WorkerBackendOpts {
@@ -146,6 +164,12 @@ export interface WorkerBackendOpts {
   /** window.location.origin: absolute, because a blob worker has no usable relative base. */
   origin: string;
   timeoutMs?: Partial<Record<RpcKind, number>>;
+  /**
+   * Opens a page-side Cross-Origin Storage bridge (cos-bridge.ts openPageCosBridge)
+   * and returns the worker end to transfer in `init`. Called only when the model
+   * enables COS; null when the page has none.
+   */
+  cosBridge?: () => { port: unknown; close: () => void } | null;
 }
 
 export function createWorkerBackend(opts: WorkerBackendOpts): ModelBackend {
@@ -161,6 +185,13 @@ export function createWorkerBackend(opts: WorkerBackendOpts): ModelBackend {
   let runCounter = 0;
   /** The worker that finished a load; a respawned worker starts empty. */
   let loadedIn: WorkerLike | null = null;
+  /** The page end of the COS bridge sent with the last init; replaced on every init. */
+  let bridge: { port: unknown; close: () => void } | null = null;
+
+  function closeBridge(): void {
+    bridge?.close();
+    bridge = null;
+  }
 
   function clearCall(id: number): void {
     const t = timers.get(id);
@@ -191,6 +222,7 @@ export function createWorkerBackend(opts: WorkerBackendOpts): ModelBackend {
     progressCbs.clear();
     stepCbs.clear();
     table.rejectAll({ phase: 'protocol', message });
+    closeBridge();
     try {
       dead?.terminate();
     } catch {
@@ -200,8 +232,23 @@ export function createWorkerBackend(opts: WorkerBackendOpts): ModelBackend {
 
   function sendInit(w: WorkerLike): void {
     if (!model) return;
-    const init: MainToWorker = { t: 'init', v: HYBRID_PROTOCOL_VERSION, origin: opts.origin, model };
-    w.postMessage(init);
+    closeBridge();
+    if (model.crossOriginStorage === true && opts.cosBridge) {
+      try {
+        bridge = opts.cosBridge();
+      } catch {
+        bridge = null; // no MessageChannel or COS threw: the cache falls back to the Cache API
+      }
+    }
+    const init: MainToWorker = {
+      t: 'init',
+      v: HYBRID_PROTOCOL_VERSION,
+      origin: opts.origin,
+      model,
+      ...(bridge ? { cosPort: bridge.port } : {}),
+    };
+    if (bridge) w.postMessage(init, [bridge.port]);
+    else w.postMessage(init);
   }
 
   /** Throws if the Worker constructor does (CSP, enterprise policy). */
@@ -264,10 +311,15 @@ export function createWorkerBackend(opts: WorkerBackendOpts): ModelBackend {
 
   return {
     setModel(cfg) {
-      const changed = !model || model.repo !== cfg.repo || model.catalogDtype !== cfg.catalogDtype;
+      const changed =
+        !model ||
+        model.repo !== cfg.repo ||
+        model.catalogDtype !== cfg.catalogDtype ||
+        (model.revision ?? null) !== (cfg.revision ?? null);
+      const cacheChanged = !!model && (model.crossOriginStorage === true) !== (cfg.crossOriginStorage === true);
       model = cfg;
       if (changed) loadedIn = null;
-      if (changed && worker) sendInit(worker);
+      if ((changed || cacheChanged) && worker) sendInit(worker);
     },
 
     async probe() {
@@ -296,6 +348,25 @@ export function createWorkerBackend(opts: WorkerBackendOpts): ModelBackend {
     },
 
     categorize: (cats) => call<CategorizeResult>('categorize', (id) => ({ t: 'categorize', id, opts: cats })),
+
+    cacheStats: () => call<ModelCacheStats>('cacheStats', (id) => ({ t: 'cacheStats', id })),
+
+    cacheClear: async (repo, revision) => {
+      const result = await call<{ removed: number }>('cacheClear', (id) => ({
+        t: 'cacheClear',
+        id,
+        repo,
+        ...(revision ? { revision } : {}),
+      }));
+      if (model?.repo === repo) loadedIn = null;
+      return result;
+    },
+
+    async bench(onProgress) {
+      const result = await call<BenchResult>('bench', (id) => ({ t: 'bench', id }), onProgress);
+      loadedIn = worker;
+      return result;
+    },
 
     async subagentRun(args, onStep, signal) {
       const runId = ++runCounter;

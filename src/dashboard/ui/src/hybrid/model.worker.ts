@@ -14,6 +14,8 @@
 
 import * as transformers from '@huggingface/transformers';
 import { createModelEngine, toWorkerError, type TransformersModule } from './model-engine.js';
+import { createCosBridgeSlot, type BridgePort } from './cos-bridge.js';
+import type { CosLike } from './model-cache.js';
 import { runSubagentOnPort } from './subagent-runner.js';
 import type { PortLike } from '../store/mirror-port-protocol.js';
 import {
@@ -37,9 +39,18 @@ interface WorkerScope {
 
 const ctx = self as unknown as WorkerScope;
 
+/**
+ * The page's COS over a bridge port, when init carried one (the COS extension only
+ * reaches the page). Every init replaces the port; the slot retires the old client.
+ */
+const cosBridge = createCosBridgeSlot();
+
 const engine = createModelEngine({
   // Static import above: the inlined worker bundle never needs a runtime chunk.
   loadTransformers: async () => transformers as unknown as TransformersModule,
+  // Native COS in the worker wins; otherwise the page's, over the bridge. Read on
+  // every cache install, so a re-init's new port replaces the one the cache used.
+  cos: () => (self.navigator as { crossOriginStorage?: CosLike } | undefined)?.crossOriginStorage ?? cosBridge.current(),
 });
 
 function send(msg: WorkerToMain): void {
@@ -74,6 +85,7 @@ async function handle(msg: MainToWorker): Promise<void> {
         return;
       }
       refusal = null;
+      cosBridge.set((msg.cosPort as BridgePort | undefined) ?? null);
       engine.setModel(msg.model, msg.origin);
       return;
     }
@@ -153,6 +165,27 @@ async function handle(msg: MainToWorker): Promise<void> {
         fail(msg.id, toWorkerError(err, 'generate'));
       } finally {
         runControllers.delete(msg.runId);
+      }
+      return;
+    }
+    case 'cacheStats':
+    case 'cacheClear': {
+      if (refusal) return fail(msg.id, { phase: 'protocol', message: `model worker refused to run: ${refusal}` });
+      try {
+        const result = msg.t === 'cacheStats' ? await engine.cacheStats() : await engine.cacheClear(msg.repo, msg.revision);
+        send({ t: 'result', id: msg.id, ok: true, result });
+      } catch (err) {
+        fail(msg.id, toWorkerError(err, 'protocol'));
+      }
+      return;
+    }
+    case 'bench': {
+      if (refusal) return fail(msg.id, { phase: 'protocol', message: `model worker refused to run: ${refusal}` });
+      try {
+        // bench() loads the model first (reporting progress like a plain load) and times that load.
+        send({ t: 'result', id: msg.id, ok: true, result: await engine.bench((label) => send({ t: 'progress', id: msg.id, label })) });
+      } catch (err) {
+        fail(msg.id, toWorkerError(err, 'generate'));
       }
       return;
     }
