@@ -8,7 +8,7 @@ import { getOperation, listGrantsForSession } from '../mcp/store.js';
 import { insertTransactions, setBudget } from '../db/queries.js';
 import { addPendingCategorizationReview, resolveCategorizationReview } from '../db/categorization-review-queries.js';
 import { upsertGoal } from '../db/goal-queries.js';
-import { mintClientToken } from '../mcp/client-tokens.js';
+import { resolveClientToken } from '../mcp/client-tokens.js';
 import { enableAuth } from '../dashboard/auth.js';
 import type { Database } from '../db/compat-sqlite.js';
 
@@ -409,6 +409,22 @@ describe('fill_transaction_filters', () => {
     expect(data.items[0]).toMatchObject({ date: '2026-09-02', amount: -6, category: 'Dining' });
   });
 
+  test("category_id 0 is the filter's Uncategorized choice: NULL, blank and 'Uncategorized' rows (#200)", async () => {
+    const db = createTestDb();
+    insertTransactions(db, [
+      { date: '2026-09-02', description: 'Null Cat', amount: -5 },
+      { date: '2026-09-03', description: 'Blank Cat', amount: -6, category: '' },
+      { date: '2026-09-04', description: 'Label Cat', amount: -7, category: 'Uncategorized' },
+      { date: '2026-09-05', description: 'Dining Cat', amount: -8, category: 'Dining' },
+    ]);
+    const scope = testScope();
+    const grants = grantTools(db, scope, ['fill_transaction_filters']);
+    const data = ((await call(db, scope, grants, 'fill_transaction_filters', { category_id: 0 })) as any).pageData;
+    expect(data.total).toBe(3);
+    expect(data.items.map((r: { amount: number }) => r.amount).sort((a: number, b: number) => a - b)).toEqual([-7, -6, -5]);
+    expect(await call(db, scope, grants, 'fill_transaction_filters', { category_id: -1 })).toMatchObject({ ok: false, status: 400, code: 'invalid_args' });
+  });
+
   test('an unknown category id is a 404 and a malformed date a 400', async () => {
     const db = createTestDb();
     seedTestData(db);
@@ -533,15 +549,12 @@ describe('declarative tools stay inside the dashboard tab', () => {
     for (const name of DECLARATIVE) expect(visible.map((d) => d.name)).not.toContain(name);
   });
 
-  test('a client token cannot be minted for one', async () => {
+  test('a client token never gets one, even with its grants live in Agent access', async () => {
     const db = createTestDb();
     const user = await makeUser(db, 'admin1', 'admin');
     enableAuth(db);
-    for (const name of DECLARATIVE) {
-      const res = mintClientToken(db, { userId: user.id, role: 'admin', profile: 'test', authEnabled: true }, { name: 'ext', tools: [name] });
-      expect(res.ok, name).toBe(false);
-    }
-    expect(() => mintTestToken(db, ['resolve_review_item'], { userId: user.id, authEnabled: true })).toThrow();
+    const { token } = mintTestToken(db, DECLARATIVE, { userId: user.id, authEnabled: true });
+    for (const g of resolveClientToken(db, token, 'test')!.grants) expect(DECLARATIVE).not.toContain(g.tool_name);
   });
 
   test('the in-tab exposed list tells the bridge which are declarative and which autosubmit', () => {

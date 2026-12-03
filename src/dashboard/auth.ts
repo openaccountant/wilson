@@ -6,6 +6,7 @@ import {
   expirePendingOperationsForUser,
   isDashboardAuthEnabled,
 } from '../mcp/store.js';
+import { chatSessionOwnerId, getChatSessionById } from '../db/queries.js';
 
 export interface DashboardUser {
   id: number;
@@ -23,6 +24,19 @@ export interface DashboardUser {
  */
 export function canWrite(role: DashboardUser['role']): boolean {
   return role === 'admin';
+}
+
+/**
+ * Whether a dashboard user may read or append to chat session `sessionId`. Auth off (`user` null): any session.
+ * Auth on: a session is its starter's alone, so nobody writes into, or reads, another user's history (a viewer may
+ * chat, #156, but only in their own sessions). An ownerless session (started with auth off) is the admins'. An id
+ * with no session row is nobody's: a caller cannot plant turns under an id the server never minted.
+ */
+export function mayUseChatSession(db: Database, sessionId: string, user: Pick<DashboardUser, 'id' | 'role'> | null): boolean {
+  if (!user) return true;
+  if (!getChatSessionById(db, sessionId)) return false;
+  const owner = chatSessionOwnerId(sessionId);
+  return owner === null ? canWrite(user.role) : owner === user.id;
 }
 
 // ── Config ──────────────────────────────────────────────────────────────────
@@ -179,7 +193,7 @@ function hasOtherActiveAdmin(db: Database, id: number): boolean {
 }
 
 /** How a user lost the right to change data: deactivated, or moved to a role that cannot write. */
-export type WriteRevocation = 'deactivated' | 'demoted';
+export type WriteRevocation = 'deactivated' | 'demoted' | 'password_changed';
 
 type WriteRevokedListener = (db: Database, userId: number, why: WriteRevocation) => void;
 const writeRevokedListeners = new Set<WriteRevokedListener>();
@@ -306,6 +320,72 @@ export function validateToken(db: Database, token: string): DashboardUser | null
     WHERE s.token = @token AND julianday(s.expires_at) > julianday(@now) AND u.is_active = 1
   `).get({ token, now: new Date().toISOString() }) as DashboardUser | undefined;
   return row ?? null;
+}
+
+export const MIN_PASSWORD_LENGTH = 8;
+
+const PASSWORD_CHANGE_MAX_FAILURES = 5;
+const PASSWORD_CHANGE_WINDOW_MS = 15 * 60 * 1000;
+/**
+ * Current-password attempts per session token (in memory; a restart clears it). Keyed by the session, not
+ * the user: a stolen session gets five guesses and is then ended, and it cannot lock the owner's other
+ * sessions out of changing the password. Tokens are random, so one map serves every profile.
+ */
+const passwordChangeAttempts = new Map<string, { count: number; since: number }>();
+
+/** Clears the change-password throttle (tests). */
+export function resetPasswordChangeThrottle(): void {
+  passwordChangeAttempts.clear();
+}
+
+/**
+ * Verify the current password of `userId` for the session `token`. The attempt is counted before the
+ * awaited verify, so requests sent in parallel cannot all pass the limit check first. A session that uses
+ * up its attempts is signed out.
+ */
+export async function verifyCurrentPassword(
+  db: Database,
+  userId: number,
+  current: string,
+  token: string
+): Promise<'ok' | 'wrong_password' | 'rate_limited' | 'inactive'> {
+  const now = Date.now();
+  for (const [key, e] of passwordChangeAttempts) {
+    if (now - e.since > PASSWORD_CHANGE_WINDOW_MS) passwordChangeAttempts.delete(key);
+  }
+  const row = db.prepare('SELECT password_hash, is_active FROM dashboard_users WHERE id = @id')
+    .get({ id: userId }) as { password_hash: string; is_active: number } | undefined;
+  if (!row || !row.is_active) return 'inactive';
+  const entry = passwordChangeAttempts.get(token) ?? { count: 0, since: now };
+  if (entry.count >= PASSWORD_CHANGE_MAX_FAILURES) {
+    revokeToken(db, token);
+    return 'rate_limited';
+  }
+  entry.count += 1;
+  passwordChangeAttempts.set(token, entry);
+  if (await Bun.password.verify(current, row.password_hash)) {
+    passwordChangeAttempts.delete(token);
+    return 'ok';
+  }
+  if (entry.count >= PASSWORD_CHANGE_MAX_FAILURES) revokeToken(db, token);
+  return 'wrong_password';
+}
+
+/**
+ * Store an already-hashed new password for `userId` and end every other session of theirs (all but
+ * `keepToken`), plus their WebMCP / HTTP-MCP grants and the operations pending under them: whoever held
+ * the old password, or a stolen session, loses access with it. The caller has verified the current password.
+ */
+export function applyPasswordChange(db: Database, userId: number, newHash: string, keepToken: string): void {
+  db.transaction(() => {
+    db.prepare("UPDATE dashboard_users SET password_hash = @hash, updated_at = datetime('now') WHERE id = @id")
+      .run({ id: userId, hash: newHash });
+    db.prepare('DELETE FROM dashboard_sessions WHERE user_id = @id AND token != @keep').run({ id: userId, keep: keepToken });
+    revokeGrantsForUser(db, userId);
+    expirePendingOperationsForUser(db, userId, 'password_changed');
+  })();
+  // A stolen session may have a chat run in flight or 'allow-session' approvals: end both with it.
+  notifyWriteRevoked(db, userId, 'password_changed');
 }
 
 export function revokeToken(db: Database, token: string): void {

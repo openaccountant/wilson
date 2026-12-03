@@ -379,7 +379,7 @@ export function ReviewTab() {
   for (const e of lanes) laneCounts[e.route.lane]++;
 
   // ── Agent journey: show one review (`open_review_item`) ────────────────────
-  // The bridge registers the tool only while this tab shows, after the server confirmed the review is pending. The
+  // Registered on every tab (called elsewhere, it opens this one first); runs after the server confirmed the review is pending. The
   // handler pre-selects it in the form and says whether that really happened.
   const [preselect, setPreselect] = useState<{ id: number; nonce: number } | null>(null);
   const latest = useRef({ pending, canAct });
@@ -420,7 +420,7 @@ export function ReviewTab() {
 
   return (
     <div className="flex-1 flex flex-col overflow-hidden">
-      <div className="shrink-0 p-6 pb-0 space-y-4">
+      <div className="shrink-0 p-3 sm:p-6 pb-0 sm:pb-0 space-y-4">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-3">
             <h2 className="text-lg font-semibold text-text">Review</h2>
@@ -463,7 +463,7 @@ export function ReviewTab() {
         )}
       </div>
 
-      <div className="flex-1 overflow-y-auto px-6 py-4 min-h-0">
+      <div className="flex-1 overflow-y-auto px-3 sm:px-6 py-4 min-h-0">
         {!error && <div className="mb-3"><PrelabelPanel reviews={pending} canAct={canAct} onResults={handlePrelabelResults} /></div>}
 
         {(loading || (queueEmpty && !emptyReady)) && (
@@ -505,7 +505,7 @@ export function ReviewTab() {
         )}
 
         {!loading && !error && pending.length > 0 && (
-          <div className="bg-surface-raised border border-border rounded-lg overflow-hidden">
+          <div className="bg-surface-raised border border-border rounded-lg overflow-x-auto">
             <table className="w-full text-sm">
               <thead className="sticky top-0 bg-surface-raised z-10">
                 <tr className="border-b border-border text-text-secondary text-xs uppercase tracking-wide">

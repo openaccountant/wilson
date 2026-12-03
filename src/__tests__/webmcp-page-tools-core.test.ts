@@ -1,8 +1,9 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { AGENT_GUARD_MS, MAX_PAGE_CONTEXT_TOOLS, UNTRUSTED_NOTE, agentGuardUntil, availableToolsFor, buildPageContext, clipPageText, dateOutsideRange, navigateRefusal, SETTINGS_LEAVE_REFUSAL, SETTINGS_TAB_REFUSAL, isAgentGuarded, isInView, monthBoundsOf, parseTab, pollUntil, safeCategoryFilter, settleWithin, shouldScrollForAgent, visibleBounds, waitForActiveTab } from '../dashboard/webmcp-page-tools-core.js';
+import { AGENT_GUARD_MS, MAX_PAGE_CONTEXT_TOOLS, UNTRUSTED_NOTE, agentGuardUntil, availableToolsFor, toolTabsFor, buildPageContext, clipPageText, dateOutsideRange, navigateRefusal, SETTINGS_LEAVE_REFUSAL, SETTINGS_TAB_REFUSAL, isAgentGuarded, isInView, monthBoundsOf, parseTab, pollUntil, safeCategoryFilter, settleWithin, shouldScrollForAgent, visibleBounds, waitForActiveTab } from '../dashboard/webmcp-page-tools-core.js';
 import { getPageRegistry, type LiveToolInfo } from '../dashboard/webmcp-page-registry.js';
 import { TAB_IDS } from '../dashboard/webmcp-session.js';
+import { MCP_TOOL_CATALOG } from '../mcp/tool-catalog.js';
 
 /**
  * The pure half of the page tools React registers: what `get_page_context` says, and which tools `navigate_to_tab`
@@ -222,7 +223,7 @@ describe('availableToolsFor', () => {
     return registry;
   }
 
-  test("lists the live tools that are global or belong to the tab, imperative and declarative alike, sorted", () => {
+  test('lists every live tool on every tab, whatever tab it belongs to, imperative and declarative alike, sorted', () => {
     const registry = registryWith([
       info('navigate_to_tab', 'global'),
       info('open_transaction', { tab: 'transactions' }),
@@ -230,9 +231,21 @@ describe('availableToolsFor', () => {
       info('open_review_item', { tab: 'review' }),
       info('set_budget', { tab: 'goals' }, 'declarative'),
     ]);
-    expect(availableToolsFor(registry, 'transactions')).toEqual(['filter_transactions', 'navigate_to_tab', 'open_transaction']);
-    expect(availableToolsFor(registry, 'review')).toEqual(['navigate_to_tab', 'open_review_item']);
-    expect(availableToolsFor(registry, 'overview')).toEqual(['navigate_to_tab']);
+    const all = ['filter_transactions', 'navigate_to_tab', 'open_review_item', 'open_transaction', 'set_budget'];
+    // Tools no longer appear and disappear with the tab (clients cache the list): one answer everywhere.
+    for (const tab of ['transactions', 'review', 'overview', 'goals']) expect(availableToolsFor(registry, tab)).toEqual(all);
+    // toolTabs names the ones that open another tab when called, and only those.
+    expect(toolTabsFor(registry, 'transactions')).toEqual({ open_review_item: 'review', set_budget: 'goals' });
+    expect(toolTabsFor(registry, 'overview')).toEqual({ filter_transactions: 'transactions', open_transaction: 'transactions', open_review_item: 'review', set_budget: 'goals' });
+  });
+
+  test('open_tab with every catalog tool granted stays inside its 1,500-character bound, toolTabs included', () => {
+    const infos = MCP_TOOL_CATALOG.filter((d) => d.transports.includes('webmcp')).map((d) => info(d.name, d.surface, d.exposure));
+    const registry = registryWith(infos);
+    for (const tab of TAB_IDS) {
+      const answer = { tab, tools: availableToolsFor(registry, tab), toolTabs: toolTabsFor(registry, tab) };
+      expect(JSON.stringify(answer).length).toBeLessThanOrEqual(1500);
+    }
   });
 
   test('an ungranted tool is never listed, and info without a surface counts as global', () => {

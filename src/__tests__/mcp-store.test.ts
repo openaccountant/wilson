@@ -5,8 +5,8 @@ import {
   createGrants, validateGrant, revokeGrant, revokeGrantsForSession, revokeGrantsForUser,
   createOperation, getOperation, listPendingOperations, markOperationStatus,
   issueApprovalToken, consumeApprovalToken,
-  listGrantsForSession, cleanExpiredGrants, cleanExpiredApprovalTokens, sweepOperations, expireStaleOperations,
-  pendingCountForPrincipal, pendingCountForUser, isOperationExpired,
+  listGrantsForSession, listProfileGrants, revokeProfileGrants, cleanExpiredGrants, cleanExpiredApprovalTokens, sweepOperations, expireStaleOperations,
+  pendingCountForPrincipal, pendingCountForUser, isOperationExpired, principalHeldGrantSince,
 } from '../mcp/store.js';
 import { appendAudit } from '../mcp/audit.js';
 import { runMcpMaintenance } from '../mcp/maintenance.js';
@@ -42,7 +42,7 @@ describe('mcp grants', () => {
     const db = storeDb();
     const grant = makeGrant(db);
     const result = validateGrant(db, grant.id, 'edit_transaction', 'digest-1', {
-      userId: 1, role: 'admin', profile: 'default', origin: 'http://localhost:3141', sessionGeneration: 'tab-a',
+      userId: 1, role: 'admin', profile: 'default',
     });
     expect(result.ok).toBe(true);
   });
@@ -61,7 +61,7 @@ describe('mcp grants', () => {
     const db = storeDb();
     const grant = makeGrant(db);
     const result = validateGrant(db, grant.id, 'delete_transaction', 'digest-1', {
-      userId: 1, role: 'admin', profile: 'default', origin: 'http://localhost:3141', sessionGeneration: 'tab-a',
+      userId: 1, role: 'admin', profile: 'default',
     });
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.reason).toBe('scope_mismatch');
@@ -71,7 +71,7 @@ describe('mcp grants', () => {
     const db = storeDb();
     const grant = makeGrant(db);
     const result = validateGrant(db, grant.id, 'edit_transaction', 'digest-CHANGED', {
-      userId: 1, role: 'admin', profile: 'default', origin: 'http://localhost:3141', sessionGeneration: 'tab-a',
+      userId: 1, role: 'admin', profile: 'default',
     });
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.reason).toBe('schema_changed');
@@ -81,37 +81,36 @@ describe('mcp grants', () => {
     const db = storeDb();
     const grant = makeGrant(db, { profile: 'personal' });
     const result = validateGrant(db, grant.id, 'edit_transaction', 'digest-1', {
-      userId: 1, role: 'admin', profile: 'business', origin: 'http://localhost:3141', sessionGeneration: 'tab-a',
+      userId: 1, role: 'admin', profile: 'business',
     });
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.reason).toBe('scope_mismatch');
   });
 
-  test('foreign origin invalidates the grant', () => {
-    const db = storeDb();
-    const grant = makeGrant(db);
-    const result = validateGrant(db, grant.id, 'edit_transaction', 'digest-1', {
-      userId: 1, role: 'admin', profile: 'default', origin: 'http://evil.example', sessionGeneration: 'tab-a',
-    });
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.reason).toBe('scope_mismatch');
-  });
-
-  test('a different browser tab (session generation) cannot use another tab\'s grant', () => {
+  test('grants are profile-wide: the origin and session a call comes from do not matter', () => {
     const db = storeDb();
     const grant = makeGrant(db, { sessionGeneration: 'tab-a' });
-    const result = validateGrant(db, grant.id, 'edit_transaction', 'digest-1', {
-      userId: 1, role: 'admin', profile: 'default', origin: 'http://localhost:3141', sessionGeneration: 'tab-b',
-    });
+    // Another browser (or a client token) of the same user, role and profile uses the same grant.
+    expect(validateGrant(db, grant.id, 'edit_transaction', 'digest-1', { userId: 1, role: 'admin', profile: 'default' }).ok).toBe(true);
+    // A different user in the same profile does not.
+    const other = validateGrant(db, grant.id, 'edit_transaction', 'digest-1', { userId: 42, role: 'admin', profile: 'default' });
+    expect(other.ok).toBe(false);
+    if (!other.ok) expect(other.reason).toBe('scope_mismatch');
+  });
+
+  test('a legacy client-token grant row (tok:<id>) is never valid or listed', () => {
+    const db = storeDb();
+    const grant = makeGrant(db, { sessionGeneration: 'tok:abc', origin: 'http-mcp-client' });
+    const result = validateGrant(db, grant.id, 'edit_transaction', 'digest-1', { userId: 1, role: 'admin', profile: 'default' });
     expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.reason).toBe('scope_mismatch');
+    expect(listProfileGrants(db, 'default')).toEqual([]);
   });
 
   test('viewer role cannot use an admin-scoped grant', () => {
     const db = storeDb();
     const grant = makeGrant(db, { role: 'admin' });
     const result = validateGrant(db, grant.id, 'edit_transaction', 'digest-1', {
-      userId: 1, role: 'viewer', profile: 'default', origin: 'http://localhost:3141', sessionGeneration: 'tab-a',
+      userId: 1, role: 'viewer', profile: 'default',
     });
     expect(result.ok).toBe(false);
   });
@@ -121,7 +120,7 @@ describe('mcp grants', () => {
     const grant = makeGrant(db);
     revokeGrant(db, grant.id);
     const result = validateGrant(db, grant.id, 'edit_transaction', 'digest-1', {
-      userId: 1, role: 'admin', profile: 'default', origin: 'http://localhost:3141', sessionGeneration: 'tab-a',
+      userId: 1, role: 'admin', profile: 'default',
     });
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.reason).toBe('revoked');
@@ -133,10 +132,10 @@ describe('mcp grants', () => {
     const grantB = makeGrant(db, { sessionGeneration: 'tab-b' });
     revokeGrantsForSession(db, 'tab-a');
     expect(validateGrant(db, grantA.id, 'edit_transaction', 'digest-1', {
-      userId: 1, role: 'admin', profile: 'default', origin: 'http://localhost:3141', sessionGeneration: 'tab-a',
+      userId: 1, role: 'admin', profile: 'default',
     }).ok).toBe(false);
     expect(validateGrant(db, grantB.id, 'edit_transaction', 'digest-1', {
-      userId: 1, role: 'admin', profile: 'default', origin: 'http://localhost:3141', sessionGeneration: 'tab-b',
+      userId: 1, role: 'admin', profile: 'default',
     }).ok).toBe(true);
   });
 
@@ -145,9 +144,9 @@ describe('mcp grants', () => {
     const grantA = makeGrant(db, { userId: 42, sessionGeneration: 'tab-a' });
     const grantB = makeGrant(db, { userId: 42, sessionGeneration: 'tab-b' });
     revokeGrantsForUser(db, 42);
-    for (const [grant, sessionGeneration] of [[grantA, 'tab-a'], [grantB, 'tab-b']] as const) {
+    for (const grant of [grantA, grantB]) {
       const result = validateGrant(db, grant.id, 'edit_transaction', 'digest-1', {
-        userId: 42, role: 'admin', profile: 'default', origin: 'http://localhost:3141', sessionGeneration,
+        userId: 42, role: 'admin', profile: 'default',
       });
       expect(result.ok).toBe(false);
     }
@@ -367,7 +366,7 @@ describe('cleanup sweeps', () => {
 });
 
 describe('ownership-scoped grant helpers', () => {
-  const owner = { userId: 1, profile: 'default', origin: 'http://localhost:3141' };
+  const owner = { userId: 1, profile: 'default' };
 
   test('listGrantsForSession and revokeGrant honor the owner filter', () => {
     const db = createTestDb();
@@ -375,7 +374,6 @@ describe('ownership-scoped grant helpers', () => {
     expect(listGrantsForSession(db, 'tab-a', owner)).toHaveLength(1);
     expect(listGrantsForSession(db, 'tab-a', { ...owner, userId: 2 })).toHaveLength(0);
     expect(listGrantsForSession(db, 'tab-a', { ...owner, profile: 'other' })).toHaveLength(0);
-    expect(listGrantsForSession(db, 'tab-a', { ...owner, origin: 'http://evil.example' })).toHaveLength(0);
     expect(revokeGrant(db, grant.id, { ...owner, userId: 2 })).toBe(0);
     expect(revokeGrant(db, grant.id, owner)).toBe(1);
     expect(revokeGrant(db, grant.id, owner)).toBe(0); // already revoked
@@ -384,7 +382,7 @@ describe('ownership-scoped grant helpers', () => {
   test('a NULL user (auth off) matches only NULL-user grants', () => {
     const db = createTestDb();
     makeGrant(db, { userId: null });
-    const noAuth = { userId: null, profile: 'default', origin: 'http://localhost:3141' };
+    const noAuth = { userId: null, profile: 'default' };
     expect(listGrantsForSession(db, 'tab-a', noAuth)).toHaveLength(1);
     expect(listGrantsForSession(db, 'tab-a', owner)).toHaveLength(0);
   });
@@ -394,6 +392,33 @@ describe('ownership-scoped grant helpers', () => {
     makeGrant(db, { userId: 1 });
     expect(revokeGrantsForSession(db, 'tab-a', { ...owner, userId: 2 })).toBe(0);
     expect(revokeGrantsForSession(db, 'tab-a', owner)).toBe(1);
+  });
+
+  test('revoking one grant takes the same tool from every browser; revokeProfileGrants clears the profile', () => {
+    const db = createTestDb();
+    const a = makeGrant(db, { userId: 1, sessionGeneration: 'browser-a' });
+    makeGrant(db, { userId: 1, sessionGeneration: 'browser-b' });
+    makeGrant(db, { userId: 2, sessionGeneration: 'browser-c' });
+    expect(listProfileGrants(db, 'default', owner)).toHaveLength(2);
+    expect(revokeGrant(db, a.id, owner)).toBe(2); // both rows of user 1's edit_transaction
+    expect(listProfileGrants(db, 'default', owner)).toHaveLength(0);
+    expect(listProfileGrants(db, 'default', { ...owner, userId: 2 })).toHaveLength(1);
+    makeGrant(db, { userId: 1 });
+    expect(revokeProfileGrants(db, 'default', owner)).toBe(1);
+    expect(revokeProfileGrants(db, 'default')).toBe(1); // an admin's revoke-all: everyone's
+    expect(listProfileGrants(db, 'default')).toEqual([]);
+  });
+
+  test('a principal that used a grant made in another browser still counts as having held one (judge review flag)', () => {
+    const db = createTestDb();
+    const grant = makeGrant(db, { sessionGeneration: 'browser-a' });
+    expect(principalHeldGrantSince(db, 'token-b', Date.now() - 60_000)).toBe(false);
+    appendAudit(db, {
+      transport: 'http-mcp', principalKind: 'client_token', principalId: 'token-b', userId: 1, role: 'admin', origin: 'http-mcp-client',
+      toolName: 'edit_transaction', classification: 'read', decision: 'allowed', grantId: grant.id,
+    });
+    expect(principalHeldGrantSince(db, 'token-b', Date.now() - 60_000)).toBe(true);
+    expect(principalHeldGrantSince(db, 'token-b', Date.now() + 60_000)).toBe(false);
   });
 
   test('the unscoped forms keep working', () => {

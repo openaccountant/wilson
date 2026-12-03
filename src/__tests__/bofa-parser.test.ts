@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { parseBofA } from '../tools/import/parsers/bofa.js';
+import { parseBofA, parseBofADetailed } from '../tools/import/parsers/bofa.js';
 
 describe('parseBofA', () => {
   describe('checking format with header stripping', () => {
@@ -132,6 +132,31 @@ describe('parseBofA', () => {
       const txns = parseBofA(csv);
       expect(txns).toHaveLength(1);
       expect(txns[0].amount).toBe(-50);
+    });
+  });
+
+  describe('shared amount parser', () => {
+    test('US amounts are unchanged: thousands, $, parentheses', () => {
+      const csv = [
+        'Date,Description,Amount,Running Bal.',
+        '01/15/2026,RENT,"-1,234.56","8,765.44"',
+        '01/16/2026,PAYCHECK,"$2,000.00","10,765.44"',
+        '01/17/2026,FEE,(45.00),"10,720.44"',
+      ].join('\n');
+      const { transactions, warnings } = parseBofADetailed(csv);
+      expect(transactions.map((t) => t.amount)).toEqual([-1234.56, 2000, -45]);
+      expect(warnings).toEqual([]);
+    });
+
+    test('an amount that is not a US number is left out with a warning, not misread', () => {
+      const csv = [
+        'Date,Description,Amount,Running Bal.',
+        '01/15/2026,OK,-10.00,100.00',
+        '01/16/2026,ODD,"12,50",112.50',
+      ].join('\n');
+      const { transactions, warnings } = parseBofADetailed(csv);
+      expect(transactions.map((t) => t.description)).toEqual(['OK']);
+      expect(warnings).toEqual(['1 row was left out because the amount could not be read ("12,50").']);
     });
   });
 });

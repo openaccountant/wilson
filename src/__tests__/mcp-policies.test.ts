@@ -12,6 +12,7 @@ import {
   type PolicyActor,
 } from '../mcp/policies.js';
 import { setKillSwitch } from '../mcp/engine.js';
+import { buildAgentState } from '../mcp/agent-state.js';
 import { setGlobalAgentState } from '../mcp/global-state.js';
 
 afterEach(() => setGlobalAgentState({ enabled: undefined, killSwitchEpoch: undefined }));
@@ -126,7 +127,7 @@ describe('who may set a policy', () => {
     const rows = listPolicies(db, null);
     expect(rows.find((r) => r.tool === 'get_cash_forecast')).toEqual({ tool: 'get_cash_forecast', policy: 'ask', effective: 'ask' });
     expect(rows.find((r) => r.tool === 'update_transaction')).toEqual({ tool: 'update_transaction', policy: 'ask', effective: 'ask' });
-    expect(rows).toHaveLength(MCP_TOOL_CATALOG.length);
+    expect(rows).toHaveLength(MCP_TOOL_CATALOG.length + 1);
   });
 });
 
@@ -187,5 +188,54 @@ describe('policy is enforced on the one call path', () => {
     const out = await callTool(db, scope, grants.search_transactions, 'search_transactions', { query: 'groceries' }, 'imperative');
     expect(out).toMatchObject({ ok: true, kind: 'read' });
     expect(firstTxnId(db)).toBeGreaterThan(0);
+  });
+});
+
+describe('import_file (stdio-only tool, #219)', () => {
+  test('has an Agent access row without joining the WebMCP/HTTP catalog', () => {
+    const db = createTestDb();
+    expect(MCP_TOOL_CATALOG.some((d) => d.name === 'import_file')).toBe(false);
+    expect(listPolicies(db, null).find((r) => r.tool === 'import_file')).toEqual({ tool: 'import_file', policy: 'ask', effective: 'ask' });
+  });
+
+  test('the owner can turn it off, and the stdio server sees the off row', async () => {
+    const db = createTestDb();
+    const { importPolicyOff } = await import('../mcp/stdio-server.js');
+    expect(importPolicyOff(db)).toBe(false);
+    expect(setPolicy(db, admin, 'import_file', 'off').ok).toBe(true);
+    expect(getConfiguredPolicy(db, null, 'import_file')).toBe('off');
+    expect(importPolicyOff(db)).toBe(true);
+    expect(setPolicy(db, admin, 'import_file', 'allow').ok).toBe(false);
+  });
+
+  test('the Settings row and the stdio enforcement agree across users, and Ask clears an Off set by another user', async () => {
+    const db = createTestDb();
+    const { importPolicyOff } = await import('../mcp/stdio-server.js');
+    expect(setPolicy(db, admin, 'import_file', 'off').ok).toBe(true);
+    // Auth turns on; a signed-in admin sees the same Off the stdio server enforces.
+    expect(getConfiguredPolicy(db, adminUser.userId, 'import_file')).toBe('off');
+    expect(importPolicyOff(db)).toBe(true);
+    // Switching back to Ask from the signed-in admin overwrites the auth-off row instead of leaving it to block imports.
+    expect(setPolicy(db, adminUser, 'import_file', 'ask').ok).toBe(true);
+    expect(getConfiguredPolicy(db, adminUser.userId, 'import_file')).toBe('ask');
+    expect(getConfiguredPolicy(db, null, 'import_file')).toBe('ask');
+    expect(importPolicyOff(db)).toBe(false);
+  });
+
+  test('buildAgentState lists it as a stdio-only row (locked for a viewer), matching the enforced value', () => {
+    const db = createTestDb();
+    const input = (actor: { userId: number | null; role: 'admin' | 'viewer'; authEnabled: boolean }) =>
+      ({ scope: { ...testScope(), sessionGeneration: '' }, actor, viewer: { userId: actor.userId, role: actor.role } as never, pending: [] });
+    const find = (body: ReturnType<typeof buildAgentState>) => body.tools.find((t) => t.name === 'import_file');
+    expect(find(buildAgentState(db, input(admin)))).toMatchObject({ name: 'import_file', stdioOnly: true, grant: null, policy: 'ask', policyLocked: false });
+    expect(find(buildAgentState(db, input(viewer)))).toMatchObject({ stdioOnly: true, policyLocked: true });
+    setPolicy(db, admin, 'import_file', 'off');
+    expect(find(buildAgentState(db, input(adminUser)))?.policy).toBe('off');
+  });
+
+  test('a viewer cannot change it, and a tab cannot be granted it', () => {
+    const db = createTestDb();
+    expect(setPolicy(db, viewer, 'import_file', 'off')).toMatchObject({ ok: false, code: 'role_forbidden' });
+    expect(grantLocalAccess(db, testScope(), ['import_file']).ok).toBe(false);
   });
 });

@@ -49,15 +49,9 @@ export const RevokeSessionBody = z
 export const ClientTokenBody = z
   .object({
     name: z.string().trim().min(1).max(40),
-    tools: z.array(toolName).min(1).max(20),
+    /** Ignored, accepted so older clients keep working: a token uses whatever its owner grants in Agent access. */
+    tools: z.array(toolName).max(20).optional(),
     expiresInDays: z.union([z.literal(1), z.literal(7), z.literal(30), z.literal(90)]).default(30),
-  })
-  .strict();
-
-/** `PUT /api/mcp/client-tokens/:id/tools`: the full replacement tool list (the mint rules apply again). */
-export const ClientTokenToolsBody = z
-  .object({
-    tools: z.array(toolName).min(1).max(20),
   })
   .strict();
 

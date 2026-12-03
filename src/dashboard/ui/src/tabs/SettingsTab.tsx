@@ -9,7 +9,7 @@ import { apiErrorMessage, firstAdminBody, shouldOfferFirstAdmin, validateFirstAd
 import { clearAuthToken, notifySessionChange, writeAuthToken } from '@/lib/authSession';
 import { lockMirror } from '@/store/mirror-client';
 import { dispatchAuthSession } from '@webmcp-session';
-import { availabilityHint, catalogOptionLabel } from '@/lib/modelSetup';
+import { availabilityHint, catalogOptionLabel, isAdvancedTask, taskDescription } from '@/lib/modelSetup';
 
 const MEMORY_TYPES = ['context', 'insight', 'advice'] as const;
 
@@ -77,7 +77,7 @@ function ProfileSection() {
       <div>
         <h2 className="text-xs text-text-secondary uppercase tracking-wide mb-3">Profile</h2>
         <div className="bg-surface-raised border border-border rounded-lg p-4">
-          <div className="h-[40px] animate-pulse bg-border-muted rounded" />
+          <div className="h-[40px] bg-border-muted/30 rounded" />
         </div>
       </div>
     );
@@ -171,6 +171,12 @@ function SecuritySection() {
   const [adminError, setAdminError] = useState('');
   // The server's reason when removing a user is refused (e.g. the 409 for the last active admin).
   const [userError, setUserError] = useState('');
+  const [showChangePw, setShowChangePw] = useState(false);
+  const [currentPw, setCurrentPw] = useState('');
+  const [newPw, setNewPw] = useState('');
+  const [changingPw, setChangingPw] = useState(false);
+  const [pwError, setPwError] = useState('');
+  const [pwNotice, setPwNotice] = useState('');
 
   const isAdmin = authStatus?.user?.role === 'admin';
   const authEnabled = authStatus?.authEnabled ?? false;
@@ -251,6 +257,25 @@ function SecuritySection() {
     }
   }
 
+  async function handleChangePassword() {
+    setChangingPw(true);
+    setPwError('');
+    try {
+      await api('/api/auth/password', {
+        method: 'POST',
+        body: JSON.stringify({ currentPassword: currentPw, newPassword: newPw }),
+      });
+      setCurrentPw('');
+      setNewPw('');
+      setShowChangePw(false);
+      setPwNotice('Password changed. Other sessions were signed out.');
+    } catch (err) {
+      setPwError(apiErrorMessage(err, 'Could not change the password.'));
+    } finally {
+      setChangingPw(false);
+    }
+  }
+
   async function handleDeleteUser(id: number) {
     setUserError('');
     try {
@@ -281,7 +306,7 @@ function SecuritySection() {
       <div>
         <h2 className="text-xs text-text-secondary uppercase tracking-wide mb-3">Security</h2>
         <div className="bg-surface-raised border border-border rounded-lg p-4">
-          <div className="h-[60px] animate-pulse bg-border-muted rounded" />
+          <div className="h-[60px] bg-border-muted/30 rounded" />
         </div>
       </div>
     );
@@ -401,7 +426,7 @@ function SecuritySection() {
                   {u.id !== authStatus?.user?.id && (
                     <button
                       onClick={() => handleDeleteUser(u.id)}
-                      className="text-text-muted hover:text-red bg-transparent border-none cursor-pointer text-sm p-1"
+                      className="text-text-muted hover:text-red bg-transparent border-none cursor-pointer text-sm p-1 min-h-6 min-w-6"
                       title="Remove user"
                     >
                       &times;
@@ -411,6 +436,64 @@ function SecuritySection() {
               ))}
             </div>
             {userError && <div role="alert" className="text-xs text-red mt-2">{userError}</div>}
+          </div>
+        )}
+
+        {/* Change my password (any signed-in user) */}
+        {authEnabled && authStatus?.user && (
+          <div>
+            {showChangePw ? (
+              <form
+                className="space-y-2"
+                onSubmit={(e) => { e.preventDefault(); void handleChangePassword(); }}
+              >
+                <div className="flex gap-2">
+                  <input
+                    type="password"
+                    value={currentPw}
+                    onChange={(e) => setCurrentPw(e.target.value)}
+                    placeholder="Current password"
+                    autoComplete="current-password"
+                    className="bg-surface border border-border rounded px-2 py-1.5 text-sm text-text flex-1"
+                  />
+                  <input
+                    type="password"
+                    value={newPw}
+                    onChange={(e) => setNewPw(e.target.value)}
+                    placeholder="New password (8+ characters)"
+                    autoComplete="new-password"
+                    className="bg-surface border border-border rounded px-2 py-1.5 text-sm text-text flex-1"
+                  />
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    type="submit"
+                    disabled={changingPw || !currentPw || newPw.length < 8}
+                    className="bg-green text-black px-3 py-1 rounded text-xs font-medium cursor-pointer border-none disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {changingPw ? 'Saving...' : 'Change Password'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setShowChangePw(false); setCurrentPw(''); setNewPw(''); setPwError(''); }}
+                    className="bg-transparent text-text-muted border border-border px-3 py-1 rounded text-xs cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+                {pwError && <div role="alert" className="text-xs text-red">{pwError}</div>}
+              </form>
+            ) : (
+              <div className="flex items-center gap-3">
+                <button
+                  onClick={() => { setShowChangePw(true); setPwNotice(''); }}
+                  className="text-xs text-green bg-transparent border border-border rounded px-3 py-1.5 cursor-pointer hover:border-green"
+                >
+                  Change my password
+                </button>
+                {pwNotice && <span role="status" className="text-xs text-text-muted">{pwNotice}</span>}
+              </div>
+            )}
           </div>
         )}
 
@@ -506,7 +589,7 @@ function MemoryCard({
       </div>
       <button
         onClick={() => onDelete(memory.id)}
-        className="text-text-muted hover:text-red bg-transparent border-none cursor-pointer text-sm p-1 shrink-0"
+        className="text-text-muted hover:text-red bg-transparent border-none cursor-pointer text-sm p-1 min-h-6 min-w-6 shrink-0"
         title="Delete memory"
       >
         &times;
@@ -610,7 +693,7 @@ function MemoriesSection() {
         <div className="space-y-2">
           {[0, 1, 2].map((i) => (
             <div key={i} className="bg-surface-raised border border-border rounded-lg p-3">
-              <div className="h-[40px] animate-pulse bg-border-muted rounded" />
+              <div className="h-[40px] bg-border-muted/30 rounded" />
             </div>
           ))}
         </div>
@@ -677,7 +760,7 @@ function CustomPromptSection() {
           like currency, profession, or analysis style.
         </p>
         {loading ? (
-          <div className="h-[80px] animate-pulse bg-border-muted rounded" />
+          <div className="h-[80px] bg-border-muted/30 rounded" />
         ) : (
           <>
             <textarea
@@ -772,21 +855,21 @@ function ModelRow({ row, chatModelName, catalog, canOverride, onSave }: ModelRow
 
   return (
     <div className="bg-surface border border-border rounded px-3 py-2">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-x-2 min-w-0">
           <span className="text-sm text-text shrink-0">{row.label}</span>
           {row.inUse ? (
-            <span className="text-sm text-text-muted truncate">
+            <span className="text-sm text-text-muted sm:truncate break-words">
               {row.modelName}
               {row.providerName && <span className="text-xs text-text-muted"> — via {row.providerName}</span>}
             </span>
           ) : (
-            <span className="text-sm text-text-muted truncate">
+            <span className="text-sm text-text-muted sm:truncate break-words">
               Not in use{row.note ? ` — ${row.note}` : ''}
             </span>
           )}
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 min-w-0 sm:shrink-0">
           {/* Assignment state: the chat row IS the global model setting (no
               chip). Tool rows say why they run what they run. */}
           {row.inUse && row.task !== 'chat' && (
@@ -808,6 +891,7 @@ function ModelRow({ row, chatModelName, catalog, canOverride, onSave }: ModelRow
           )}
         </div>
       </div>
+      <p className="text-xs text-text-muted mt-0.5">{taskDescription(row.task)}</p>
       {missing && (
         <p className="text-xs text-amber-500 mt-1">
           {/* `command` spans render as code, like the chat's copy of the same step. */}
@@ -855,13 +939,15 @@ function ModelRow({ row, chatModelName, catalog, canOverride, onSave }: ModelRow
 
 function ModelsSection() {
   const { data, loading, refetch } = useApi<ModelsPanel>('/api/models');
-  const { data: authStatus } = useApi<AuthStatus>('/api/auth/status');
+  const { data: authStatus, loading: authLoading } = useApi<AuthStatus>('/api/auth/status');
   // Same gate the write route enforces: admin-only when auth is on, allowed
   // in single-user local mode (auth disabled — user is null there).
   const canOverride = authStatus ? (!authStatus.authEnabled || authStatus.user?.role === 'admin') : false;
   // Machine-level capability: every row carries the same probe result.
   const webgpu = data?.tasks.some((t) => t.webgpu) ?? false;
   const chatModelName = data?.tasks.find((t) => t.task === 'chat')?.modelName ?? null;
+  // Held here (above the loading early-return) so a save's refetch doesn't remount the disclosure closed.
+  const [advancedOpen, setAdvancedOpen] = useState(false);
 
   async function handleSave(task: string, model: string | null) {
     await api('/api/models', {
@@ -871,12 +957,32 @@ function ModelsSection() {
     refetch();
   }
 
-  if (loading) {
+  const tasks = data?.tasks ?? [];
+  const mainRows = tasks.filter((t) => !isAdvancedTask(t.task));
+  const advancedRows = tasks.filter((t) => isAdvancedTask(t.task));
+  const advancedWarnings = advancedRows.filter(
+    (t) => t.inUse && availabilityHint(t.availability, t.model, canOverride),
+  ).length;
+  const renderRow = (row: ModelTaskRow) => (
+    <ModelRow
+      key={row.task}
+      row={row}
+      chatModelName={chatModelName}
+      catalog={data?.catalog ?? []}
+      canOverride={canOverride}
+      onSave={handleSave}
+    />
+  );
+
+  // Wait for the auth answer too: it decides whether the rows get their override controls, and those change the row
+  // heights, so rendering the rows first would shift everything under them when it lands.
+  if (loading || authLoading) {
     return (
       <div>
         <h2 className="text-xs text-text-secondary uppercase tracking-wide mb-3">Models</h2>
+        {/* Reserve the loaded row stack (7 task rows; taller when they wrap on a phone) so the sections below do not jump when it lands. */}
         <div className="bg-surface-raised border border-border rounded-lg p-4">
-          <div className="h-[120px] animate-pulse bg-border-muted rounded" />
+          <div className="h-[867px] sm:h-[480px] bg-border-muted/30 rounded" />
         </div>
       </div>
     );
@@ -886,31 +992,35 @@ function ModelsSection() {
     <div>
       <h2 className="text-xs text-text-secondary uppercase tracking-wide mb-3">Models</h2>
       <div className="bg-surface-raised border border-border rounded-lg p-4 space-y-3">
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
           <p className="text-xs text-text-muted">
             Which AI model handles each task — and whether it runs on this device or a cloud server.
           </p>
-          <span
-            className={`text-[10px] uppercase tracking-wide font-medium px-1.5 py-0.5 rounded shrink-0 ${
-              webgpu ? 'bg-green/15 text-green' : 'bg-border-muted/50 text-text-muted'
-            }`}
-            title="Whether this machine can accelerate local model inference with WebGPU"
-          >
-            WebGPU acceleration: {webgpu ? 'available' : 'not available'}
-          </span>
         </div>
         <div className="space-y-1.5">
-          {(data?.tasks ?? []).map((row) => (
-            <ModelRow
-              key={row.task}
-              row={row}
-              chatModelName={chatModelName}
-              catalog={data?.catalog ?? []}
-              canOverride={canOverride}
-              onSave={handleSave}
-            />
-          ))}
+          {mainRows.map(renderRow)}
         </div>
+        <details className="group" open={advancedOpen} onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}>
+          <summary className="text-xs text-text-secondary cursor-pointer select-none">
+            Advanced
+            {advancedWarnings > 0 && (
+              <span className="ml-2 text-[10px] uppercase tracking-wide font-medium px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-500">
+                {advancedWarnings} model missing
+              </span>
+            )}
+          </summary>
+          <div className="space-y-1.5 mt-2">
+            {advancedRows.map(renderRow)}
+            <span
+              className={`inline-block text-[10px] uppercase tracking-wide font-medium px-1.5 py-0.5 rounded ${
+                webgpu ? 'bg-green/15 text-green' : 'bg-border-muted/50 text-text-muted'
+              }`}
+              title="Whether this machine can accelerate local model inference with WebGPU"
+            >
+              WebGPU acceleration: {webgpu ? 'available' : 'not available'}
+            </span>
+          </div>
+        </details>
         {canOverride && (
           <p className="text-xs text-text-muted">
             Model pins apply on each task's next run — no restart needed.
@@ -997,7 +1107,7 @@ function EntitySection() {
 
         {/* Entity list */}
         {loading ? (
-          <div className="h-[60px] animate-pulse bg-border-muted rounded" />
+          <div className="h-[60px] bg-border-muted/30 rounded" />
         ) : entities && entities.length > 0 ? (
           <div className="space-y-1.5">
             {entities.map((e) => (
@@ -1023,7 +1133,7 @@ function EntitySection() {
                 <div className="flex items-center gap-1">
                   <button
                     onClick={() => startEdit(e)}
-                    className="text-text-muted hover:text-text bg-transparent border-none cursor-pointer text-xs px-1.5 py-0.5"
+                    className="text-text-muted hover:text-text bg-transparent border-none cursor-pointer text-xs px-1.5 py-0.5 min-h-6 min-w-6"
                     title="Edit entity"
                   >
                     edit
@@ -1031,7 +1141,7 @@ function EntitySection() {
                   {!e.is_default && (
                     <button
                       onClick={() => handleDelete(e.id)}
-                      className="text-text-muted hover:text-red bg-transparent border-none cursor-pointer text-sm p-1"
+                      className="text-text-muted hover:text-red bg-transparent border-none cursor-pointer text-sm p-1 min-h-6 min-w-6"
                       title="Delete entity"
                     >
                       &times;
@@ -1105,7 +1215,7 @@ function EntitySection() {
 
 export function SettingsTab() {
   return (
-    <div className="flex-1 overflow-y-auto p-6 space-y-6">
+    <div className="flex-1 overflow-y-auto p-3 sm:p-6 space-y-6">
       <ModelsSection />
       <AgentAccessCenter />
       <ProfileSection />

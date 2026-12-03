@@ -1,9 +1,11 @@
 // csv-parse (via the statement parsers) needs the Buffer global; this chunk is the only one that loads it.
 import '@/buffer-shim';
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { useApi } from '@/hooks/useApi';
 import { api } from '@/api';
 import { Dialog } from '@/components/Dialog';
+import { NewAccountForm } from '@/components/NewAccountForm';
+import { NEW_ACCOUNT_OPTION } from '@/lib/accountCreate';
 import { formatAmount, formatDate } from '@/format';
 import {
   parseStatementContent,
@@ -11,6 +13,7 @@ import {
   canCommitImport,
   type ParsedStatement,
 } from '@import-tools/client-import.js';
+import type { Account } from '@/types';
 
 /** Mirrors ImportResult in src/dashboard/api.ts (not imported — that file pulls bun:sqlite types into the ui program). */
 export interface ImportResponse {
@@ -69,6 +72,17 @@ export function ImportStatementDialog({
 }: ImportStatementDialogProps) {
   const { data: authStatus } = useApi<AuthStatus>('/api/auth/status');
   const canCommit = canCommitImport(authStatus);
+  // Optional: which account the imported rows belong to (#187). '' = none (auto-link by last4 still runs).
+  const { data: fetchedAccounts } = useApi<Account[]>(open ? '/api/accounts' : null, [open]);
+  const [accountId, setAccountId] = useState('');
+  // Accounts made here with "New account…" (#199), listed at once without waiting for a refetch.
+  const [createdAccounts, setCreatedAccounts] = useState<Account[]>([]);
+  const accounts = useMemo(() => {
+    if (!fetchedAccounts) return null;
+    const known = new Set(fetchedAccounts.map((a) => a.id));
+    return [...fetchedAccounts, ...createdAccounts.filter((a) => !known.has(a.id))];
+  }, [fetchedAccounts, createdAccounts]);
+  const creatingAccount = accountId === NEW_ACCOUNT_OPTION;
 
   const [parsing, setParsing] = useState(false);
   const [parseError, setParseError] = useState('');
@@ -87,6 +101,8 @@ export function ImportStatementDialog({
       setCommitting(false);
       setCommitError('');
       setDragOver(false);
+      setAccountId('');
+      setCreatedAccounts([]);
     }
   }, [open]);
 
@@ -142,6 +158,7 @@ export function ImportStatementDialog({
           filename: parsed.filename,
           bank: parsed.statement.bank,
           fileHash: parsed.fileHash,
+          accountId: accountId === '' || creatingAccount ? null : Number(accountId),
           transactions: parsed.statement.transactions.map((t) => ({
             date: t.date,
             description: t.description,
@@ -180,9 +197,6 @@ export function ImportStatementDialog({
       title="Import statement"
       footer={
         <div className="flex items-center justify-between gap-2">
-          {!canCommit && (
-            <span className="text-xs text-text-muted">Importing requires an admin account.</span>
-          )}
           <div className="flex items-center gap-2 ml-auto">
             <button
               onClick={onClose}
@@ -192,7 +206,7 @@ export function ImportStatementDialog({
             </button>
             <button
               onClick={handleCommit}
-              disabled={!parsed || !canCommit || committing}
+              disabled={!parsed || !canCommit || committing || creatingAccount}
               className="bg-green-700 hover:bg-green-600 disabled:bg-green-900/40 disabled:text-text-muted text-white text-sm font-medium px-4 py-2 rounded-lg transition-colors cursor-pointer disabled:cursor-not-allowed border-none"
             >
               {committing ? 'Importing…' : 'Import to database'}
@@ -211,6 +225,17 @@ export function ImportStatementDialog({
           e.target.value = '';
         }}
       />
+
+      {/* The role is known before any work (#190): say so first, and what to do instead. */}
+      {!canCommit && (
+        <div role="note" className="mb-3 border border-yellow/40 bg-yellow/10 rounded-md px-3 py-2 text-sm text-text">
+          <p className="font-medium">Importing is admin-only.</p>
+          <p className="text-xs text-text-secondary mt-0.5">
+            Ask your household admin to import this statement, or to give you an admin account. You can still
+            preview a file here: it is parsed in your browser and nothing is sent.
+          </p>
+        </div>
+      )}
 
       {/* Drop / browse zone */}
       {!preview && (
@@ -254,6 +279,20 @@ export function ImportStatementDialog({
       {/* Parse preview */}
       {preview && parsed && (
         <div className="space-y-4">
+          {/* Parser warnings (ambiguous date order / number format, rows left out) — shown before commit. */}
+          {preview.warnings.length > 0 && (
+            <div
+              role="alert"
+              className="border border-yellow/40 bg-yellow/10 rounded-md px-3 py-2 text-sm text-text space-y-1"
+            >
+              {preview.warnings.map((warning, i) => (
+                <p key={i}>
+                  <span className="font-medium">Check before importing:</span> {warning}
+                </p>
+              ))}
+            </div>
+          )}
+
           <div className="grid grid-cols-2 gap-3 text-sm">
             <div className="bg-surface-raised border border-border rounded-md px-3 py-2">
               <div className="text-xs text-text-muted uppercase tracking-wide">Bank / format</div>
@@ -312,6 +351,41 @@ export function ImportStatementDialog({
               </span>
             </span>
           </div>
+
+          {canCommit && accounts && (
+            <label className="flex items-center justify-between gap-3 text-sm">
+              <span className="text-text-muted">
+                Account <span className="text-xs">(optional)</span>
+              </span>
+              <select
+                value={accountId}
+                onChange={(e) => setAccountId(e.target.value)}
+                className="bg-surface-raised border border-border rounded-md px-2 py-1.5 text-sm text-text focus:outline-none focus:border-green max-w-[60%]"
+              >
+                <option value="">None — leave unassigned</option>
+                {accounts.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name}
+                    {a.account_number_last4 ? ` ··${a.account_number_last4}` : ''}
+                  </option>
+                ))}
+                <option value={NEW_ACCOUNT_OPTION}>New account…</option>
+              </select>
+            </label>
+          )}
+
+          {canCommit && creatingAccount && (
+            <div className="border border-border rounded-md p-3">
+              <NewAccountForm
+                compact
+                onCreated={(account) => {
+                  setCreatedAccounts((prev) => [...prev, account]);
+                  setAccountId(String(account.id));
+                }}
+                onCancel={() => setAccountId('')}
+              />
+            </div>
+          )}
 
           <button
             onClick={() => fileInputRef.current?.click()}

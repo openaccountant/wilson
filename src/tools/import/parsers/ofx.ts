@@ -1,4 +1,6 @@
 import type { ParsedTransaction } from './chase.js';
+import { parseAmount, resolveDecimalSeparator } from './amount.js';
+import { looksNumeric, unreadableAmounts, type ImportParseOptions, type ParseReport } from './report.js';
 
 /**
  * Parse an OFX date string to YYYY-MM-DD.
@@ -61,12 +63,26 @@ function extractOrg(content: string): string | undefined {
  * Extracts all <STMTTRN>...</STMTTRN> blocks and maps each to a
  * ParsedTransaction using the standard field set.
  */
-export function parseOfx(content: string): ParsedTransaction[] {
+export function parseOfx(content: string, options: ImportParseOptions = {}): ParsedTransaction[] {
+  return parseOfxDetailed(content, options).transactions;
+}
+
+/**
+ * `parseOfx` plus warnings. OFX dates are YYYYMMDD, so only the decimal
+ * separator is in question: the spec allows `.` or `,` and no grouping, and
+ * some European banks write the comma. Decided once from every TRNAMT.
+ */
+export function parseOfxDetailed(content: string, options: ImportParseOptions = {}): ParseReport {
   const _org = extractOrg(content);
 
   // Extract all STMTTRN blocks
   const blockRegex = /<STMTTRN>([\s\S]*?)<\/STMTTRN>/gi;
   const transactions: ParsedTransaction[] = [];
+
+  const allAmounts = [...content.matchAll(/<TRNAMT>([^<\r\n]+)/gi)].map((m) => m[1]);
+  const number = resolveDecimalSeparator(allAmounts, { override: options.decimal, noGrouping: true });
+  const warnings = [...number.warnings];
+  const unreadable = unreadableAmounts();
 
   let match: RegExpExecArray | null;
   while ((match = blockRegex.exec(content)) !== null) {
@@ -84,8 +100,11 @@ export function parseOfx(content: string): ParsedTransaction[] {
     // DTPOSTED and TRNAMT are required to form a valid transaction
     if (!dtPosted || !trnAmt) continue;
 
-    const amount = parseFloat(trnAmt);
-    if (isNaN(amount)) continue;
+    const amount = parseAmount(trnAmt, number.decimal);
+    if (isNaN(amount)) {
+      if (looksNumeric(trnAmt)) unreadable.add(trnAmt);
+      continue;
+    }
 
     const date = parseOfxDate(dtPosted);
 
@@ -111,5 +130,6 @@ export function parseOfx(content: string): ParsedTransaction[] {
     transactions.push(txn);
   }
 
-  return transactions;
+  unreadable.flush(warnings);
+  return { transactions, warnings, detected: { decimal: number.decimal, decimalSource: number.source } };
 }

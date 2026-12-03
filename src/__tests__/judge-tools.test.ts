@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { createTestDb, ensureTestProfile } from './helpers.js';
-import { count, grantTools, makeUser, mintTestToken, testScope } from './mcp-helpers.js';
+import { count, grantProfileTools, grantTools, makeUser, mintTestToken, testScope } from './mcp-helpers.js';
 import { enableAuth, disableAuth } from '../dashboard/auth.js';
-import { checkTokenTools, resolveClientToken } from '../mcp/client-tokens.js';
+import { clientUsableGrants, resolveClientToken } from '../mcp/client-tokens.js';
 import { visibleToolDefs } from '../mcp/http-server.js';
-import { approveWebMcpOperation, callTool, exposedTools, type RequestScope } from '../mcp/engine.js';
+import { approveWebMcpOperation, callTool, exposedTools, grantLocalAccess, type RequestScope } from '../mcp/engine.js';
 import { MCP_TOOL_CATALOG, getToolDef, jsonSchemaFor, parseToolArgs, schemaDigest, toolAnnotations } from '../mcp/tool-catalog.js';
 import { setPolicy } from '../mcp/policies.js';
 import { setJudgeDailyLimit } from '../mcp/agent-settings.js';
@@ -970,16 +970,19 @@ describe('agreement is measured only on blind proposals', () => {
 });
 
 describe('judge tools over /mcp (client tokens)', () => {
-  test('mint rules: the reads work for any token; a proposal needs dashboard auth and an admin; the form is tab-only', () => {
-    expect(checkTokenTools(['list_interactions', 'get_interaction', 'get_judge_rubric'], { role: 'viewer', authEnabled: false })).toBeNull();
-    const noAuth = checkTokenTools(['propose_judgments'], { role: 'admin', authEnabled: false });
-    expect(noAuth?.status).toBe(400);
-    expect(noAuth?.error).toContain('Enable dashboard auth');
-    expect(checkTokenTools(['propose_judgments'], { role: 'admin', authEnabled: true })).toBeNull();
-    expect(checkTokenTools(['propose_judgments'], { role: 'viewer', authEnabled: true })?.status).toBe(403);
-    const form = checkTokenTools(['propose_judgment'], { role: 'admin', authEnabled: true });
-    expect(form?.status).toBe(400);
-    expect(form?.error).toContain('only works inside the dashboard tab');
+  test('grant rules: the reads work for any client; a proposal needs dashboard auth and an admin; the form is tab-only', async () => {
+    const db = createTestDb();
+    grantProfileTools(db, { userId: null, role: 'admin' }, ['list_interactions', 'get_interaction', 'get_judge_rubric', 'propose_judgments', 'propose_judgment']);
+    // Auth off: the reads (and only the reads) reach a client; the declarative form never does.
+    expect(clientUsableGrants(db, { userId: null, role: 'admin' }, 'test').map((g) => g.tool_name).sort()).toEqual(['get_interaction', 'get_judge_rubric', 'list_interactions', 'propose_judgments']);
+    const names = (authEnabled: boolean) =>
+      visibleToolDefs(MCP_TOOL_CATALOG, clientUsableGrants(db, { userId: null, role: 'admin' }, 'test'), { authEnabled, liveRole: 'admin' }).map((d) => d.name).sort();
+    expect(names(false)).toEqual(['get_interaction', 'get_judge_rubric', 'list_interactions']);
+    expect(names(true)).toEqual(['get_interaction', 'get_judge_rubric', 'list_interactions', 'propose_judgments']);
+    // A viewer cannot be granted the proposal tool at all.
+    const viewer = await makeUser(db, 'viewer1', 'viewer');
+    enableAuth(db);
+    expect(grantLocalAccess(db, testScope({ userId: viewer.id, role: 'viewer' }), ['propose_judgments'])).toMatchObject({ ok: false, status: 403 });
   });
 
   test('tools/list hides a proposal tool while dashboard auth is off, and shows it once auth is on', () => {

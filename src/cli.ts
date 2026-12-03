@@ -500,13 +500,16 @@ export async function runCli() {
 
     if (query.startsWith('/import ') || query === '/import') {
       chatLog.addQuery(query);
-      const rawPath = query.slice(8).trim();
+      // Optional trailing date-order flag for files whose dates read either way.
+      const orderFlag = query.slice(8).trim().match(/\s--(mdy|dmy)$/);
+      const rawPath = query.slice(8).trim().replace(/\s--(mdy|dmy)$/, '').trim();
       if (!rawPath) {
         chatLog.finalizeAnswer(
           'Usage: `/import <file or directory>`\n\n' +
           'Supports CSV (Chase, Amex, BofA, auto-detected), OFX, and QIF.\n' +
           'Example: `/import ~/Downloads/chase-statement.csv`\n' +
           'Example: `/import ~/Downloads/bank-statements/`\n' +
+          'Add `--dmy` (day-first) or `--mdy` (month-first) when a file\'s dates could be read either way.\n' +
           'Tip: type `@` to search for files.'
         );
         tui.requestRender();
@@ -521,12 +524,19 @@ export async function runCli() {
       tui.requestRender();
 
       try {
-        const resultJson = await csvImportTool.func({ filePath, bank: 'auto' });
+        const resultJson = await csvImportTool.func({
+          filePath,
+          bank: 'auto',
+          dateOrder: orderFlag?.[1] as 'mdy' | 'dmy' | undefined,
+        });
         const result = JSON.parse(resultJson);
         const data = result.data ?? result;
 
         if (data.error) {
-          chatLog.finalizeAnswer(`**Import failed:** ${data.error}`);
+          const hint = /dateOrder: 'mdy'/.test(String(data.error))
+            ? `\n\nRun \`/import ${rawPath} --mdy\` (month-first) or \`/import ${rawPath} --dmy\` (day-first).`
+            : '';
+          chatLog.finalizeAnswer(`**Import failed:** ${data.error}${hint}`);
         } else if (data.alreadyImported) {
           chatLog.finalizeAnswer(data.message);
         } else {
@@ -539,6 +549,9 @@ export async function runCli() {
           }
           if (data.transactionsSkipped > 0) {
             msg += `\n${data.transactionsSkipped} duplicates skipped.`;
+          }
+          for (const warning of (data.warnings ?? []) as string[]) {
+            msg += `\n\n**Warning:** ${warning}`;
           }
           msg += '\n\nRun `/categorize` to categorize them.';
           chatLog.finalizeAnswer(msg);

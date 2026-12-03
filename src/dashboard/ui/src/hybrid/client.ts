@@ -118,6 +118,12 @@ export interface HybridOpts {
   /** Called on every in-tab model status change (standalone.ts fans it out to the UIs). */
   onModelStatus?: (status: InTabModelStatus) => void;
   /**
+   * NN-01 consent gate, asked on every tryLocal with the model repo (consent.ts). False: the turn resolves
+   * {ok:false, reason:'not-opted-in'} before the probe, the worker, the Hub and the weights. standalone.ts
+   * always sets it (the localStorage opt-in); absent means no gate (unit tests of the load path).
+   */
+  isOptedIn?: (repo: string) => boolean;
+  /**
    * TEST SEAM ONLY: replaces the frozen OPEN_JEV_ROUTE_CUT for the open-jev tiebreak. Production never
    * sets it; `null` (the frozen value when no viable cut exists) disables the tiebreak.
    */
@@ -153,6 +159,13 @@ export interface LocalChatConfigResponse {
    * Absent from older servers = not local: a turn then waits for the in-tab model rather than go to the server.
    */
   serverModelLocal?: boolean;
+  /** The server's chat model id (named in the Chat opt-in copy); absent from older servers. */
+  serverModel?: string | null;
+  /**
+   * The Agent access switch (Settings → Agent access). The in-tab model reads the user's data, so with it false no
+   * turn runs on-device. Absent from older servers = on (those servers have no such switch for Chat).
+   */
+  agentAccess?: boolean;
   /** Browser subagent flag (absent from older servers = off). */
   subagent?: {
     enabled: boolean;
@@ -219,6 +232,7 @@ function modelConfigOf(cfg: LocalChatConfigResponse): WorkerModelConfig {
 
 export function createHybridChat(opts: HybridOpts) {
   const fetchImpl = opts.fetchImpl;
+  const consentGate = opts.isOptedIn;
   const base = opts.baseUrl.replace(/\/+$/, '');
 
   // ── Model backend: the worker in production, an in-thread engine in tests ──
@@ -419,6 +433,20 @@ export function createHybridChat(opts: HybridOpts) {
   }
 
   /**
+   * Whether Agent access is on, asked fresh for every turn (the switch can flip mid-conversation). Off, or no clear
+   * answer, means no on-device turn: the server answers it, and it enforces the switch itself.
+   */
+  async function agentAccessOn(): Promise<boolean> {
+    try {
+      const res = await fetchImpl(`${base}/api/config/local-chat`);
+      if (!res.ok) return false;
+      return ((await res.json()) as Partial<LocalChatConfigResponse> | null)?.agentAccess !== false;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * For a turn that needs the model: null when it is ready (now, or after
    * waiting). Otherwise the {ok:false} the turn resolves with, carrying the
    * load failure when that is why the model is not ready.
@@ -502,8 +530,14 @@ export function createHybridChat(opts: HybridOpts) {
 
   // ── Local attempt ───────────────────────────────────────────────────────
 
-  /** Best-effort record of a locally-answered exchange. Losing a history row must never become a user-facing error. */
-  async function recordLocal(query: string, answer: string, sessionId?: string | null): Promise<string | null> {
+  /**
+   * Best-effort record of a locally-answered exchange. Losing a history row must never become a user-facing error.
+   * The one refusal that matters is Agent access switched off while the turn ran (403 kill_switch): the answer was
+   * made from the user's data after the switch said no, so `accessOff` tells the caller to drop it.
+   */
+  async function recordLocal(
+    query: string, answer: string, sessionId?: string | null,
+  ): Promise<{ sessionId: string | null; accessOff?: true }> {
     try {
       const body: Record<string, unknown> = { query, answer };
       const sid = sessionId ?? null;
@@ -515,12 +549,16 @@ export function createHybridChat(opts: HybridOpts) {
       });
       if (res.ok) {
         const data = (await res.json()) as { sessionId?: string | null };
-        return data?.sessionId ?? null;
+        return { sessionId: data?.sessionId ?? null };
+      }
+      if (res.status === 403) {
+        const data = (await res.json().catch(() => null)) as { code?: string } | null;
+        if (data?.code === 'kill_switch') return { sessionId: null, accessOff: true };
       }
     } catch {
       // best-effort only
     }
-    return null;
+    return { sessionId: null };
   }
 
   /** Bundle mode (slice-1 behaviour): pre-fetched context in the prompt, one generation, no tools. */
@@ -606,8 +644,9 @@ export function createHybridChat(opts: HybridOpts) {
       return { ok: false, reason: checked.reason };
     }
 
-    const recordedSessionId = await recordLocal(query, classified.text, sessionId);
-    return { ok: true, answer: classified.text, sessionId: recordedSessionId, source: 'local' };
+    const recorded = await recordLocal(query, classified.text, sessionId);
+    if (recorded.accessOff) return { ok: false };
+    return { ok: true, answer: classified.text, sessionId: recorded.sessionId, source: 'local' };
   }
 
   /** A subagent handoff result. Total: a payload that cannot be built degrades to a plain {ok:false}. */
@@ -744,10 +783,11 @@ export function createHybridChat(opts: HybridOpts) {
       switch (outcome.kind) {
         case 'answer': {
           const recorded = await recordLocal(query, outcome.text, sessionId);
+          if (recorded.accessOff) return { ok: false };
           return {
             ok: true,
             answer: outcome.text,
-            sessionId: recorded,
+            sessionId: recorded.sessionId,
             source: 'local',
             mode: 'subagent',
             steps: outcome.steps.map((st) => ({ tool: st.tool, ms: st.ms })),
@@ -774,6 +814,20 @@ export function createHybridChat(opts: HybridOpts) {
   ): Promise<HybridResult> {
     try {
       if (verdict === 'unavailable') return { ok: false };
+
+      // ── Consent gate (NN-01) ────────────────────────────────────────────
+      // The in-tab model downloads from huggingface.co. Without the user's
+      // opt-in for this model the turn goes to the server at once: only the
+      // same-origin config read runs (it names the model the consent is for);
+      // no probe, no worker, no Hub request, no weights, no waiting.
+      if (consentGate && !(await consented())) {
+        return (await fetchConfig()) ? { ok: false, reason: 'not-opted-in' } : { ok: false };
+      }
+
+      // ── Agent access gate ───────────────────────────────────────────────
+      // The in-tab model reads the user's data (bundle rows, the mirror). With the switch off the turn goes to the
+      // server, which answers that Agent access is off without calling any model.
+      if (!(await agentAccessOn())) return { ok: false };
 
       const cfg = await loadConfig();
       if (!cfg) return { ok: false };
@@ -883,6 +937,35 @@ export function createHybridChat(opts: HybridOpts) {
     }
   }
 
+  /** The consent gate for the configured model; true when there is no gate. Never throws. */
+  async function consented(): Promise<boolean> {
+    if (!consentGate) return true;
+    const cfg = await fetchConfig();
+    if (!cfg) return false;
+    try {
+      return consentGate(cfg.repo) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Right after the opt-in click: start the background load so the status line
+   * shows the download at once, instead of on the next question. Does nothing
+   * without consent, without WebGPU, or once the model is ready. Never rejects.
+   */
+  async function warmUp(): Promise<void> {
+    try {
+      if (verdict === 'unavailable' || !(await consented())) return;
+      if (!(await loadConfig())) return;
+      if (verdict === 'unknown') await probe();
+      if (!shouldAttemptLocal(verdict) || modelReady()) return;
+      void startBackgroundLoad(await serverAnswersLocally());
+    } catch (err) {
+      console.warn('[hybrid-chat] in-tab model warm-up failed:', err);
+    }
+  }
+
   /** Terminate the worker and fail anything in flight. A later call respawns it lazily. */
   function dispose(): void {
     backendInstance?.dispose();
@@ -895,6 +978,7 @@ export function createHybridChat(opts: HybridOpts) {
     loadModel,
     tryLocal,
     categorizeSample,
+    warmUp,
     /** Current in-tab model status (HybridOpts.onModelStatus reports each change). */
     getModelStatus: (): InTabModelStatus => modelStatus,
     dispose,

@@ -26,13 +26,17 @@ export async function withRetry<T>(
   fn: () => Promise<T>,
   provider: string,
   maxAttempts = 3,
-  opts: { signal?: AbortSignal; retryTimeouts?: boolean; noRetryAfterMs?: number } = {},
+  opts: { signal?: AbortSignal; retryTimeouts?: boolean; noRetryAfterMs?: number; mayCall?: () => boolean } = {},
 ): Promise<T> {
+  const { mayCall } = opts;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const attemptStart = Date.now();
     try {
+      // Asked before every attempt, so a retry after Agent access was turned off never sends the prompt.
+      if (mayCall && !mayCall()) throw new ModelCallRefusedError();
       return await fn();
     } catch (e) {
+      if (e instanceof ModelCallRefusedError) throw e;
       const message = e instanceof Error ? e.message : String(e);
       const errorType = classifyError(message);
       logger.error(`[${provider} API] ${errorType} error (attempt ${attempt + 1}/${maxAttempts}): ${message}`);
@@ -79,6 +83,20 @@ export interface CallLlmOptions {
   callType?: string;
   /** Generation cap. Honored by the Transformers adapter; other adapters ignore it in this slice. */
   maxTokens?: number;
+  /**
+   * The caller's authority to make this call at all (the dashboard chat's Agent access switch), asked right before
+   * the provider is reached. When it says no, the call throws ModelCallRefusedError and no prompt leaves the
+   * process, so data a tool read just before the switch was turned off never reaches another model call.
+   */
+  mayCall?: () => boolean;
+}
+
+/** Thrown by callLlm when `mayCall` refuses: the run stops before any provider sees the prompt. */
+export class ModelCallRefusedError extends Error {
+  constructor() {
+    super('Model call refused: Agent access is off');
+    this.name = 'ModelCallRefusedError';
+  }
 }
 
 export interface LlmResult {
@@ -125,6 +143,8 @@ export async function callLlm(prompt: string, options: CallLlmOptions = {}): Pro
     signal,
     retryTimeouts: !isOllama,
     noRetryAfterMs: isOllama ? LOCAL_NO_RETRY_AFTER_MS : undefined,
+    // Agent access gate (kill switch): asked before every attempt, retries included.
+    mayCall: options.mayCall,
   };
   const startTime = Date.now();
   const promptChars = prompt.length + finalSystemPrompt.length;

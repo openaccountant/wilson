@@ -165,16 +165,25 @@ export function buildPageContext(input: PageContextInput): PageContext {
 }
 
 /**
- * The tools an agent will have once `tab` shows: every live tool (imperative or declarative) that is global or
- * belongs to that tab. Only what the bridge published as live, so an ungranted tool is never named.
+ * The tools an agent has while `tab` shows: every live tool (imperative or declarative), whatever tab it belongs to,
+ * because every granted tool is registered on every tab (a tab's tool called from elsewhere opens its tab first). Only
+ * what the bridge published as live, so an ungranted tool is never named. `tab` is kept for the call sites.
  */
-export function availableToolsFor(registry: Pick<PageRegistry, 'liveTools' | 'toolInfo'>, tab: string): string[] {
-  const names: string[] = [];
-  for (const name of registry.liveTools()) {
+export function availableToolsFor(registry: Pick<PageRegistry, 'liveTools' | 'toolInfo'>, _tab: string): string[] {
+  return [...registry.liveTools()].sort().slice(0, MAX_PAGE_CONTEXT_TOOLS);
+}
+
+/**
+ * The listed tools that belong to a tab other than `tab`, with that tab: calling one opens it. Ids only (tool names and
+ * tab ids), bounded like the list it annotates.
+ */
+export function toolTabsFor(registry: Pick<PageRegistry, 'liveTools' | 'toolInfo'>, tab: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const name of availableToolsFor(registry, tab)) {
     const surface = registry.toolInfo(name)?.surface;
-    if (surface === undefined || surface === 'global' || surface.tab === tab) names.push(name);
+    if (surface !== undefined && surface !== 'global' && surface.tab !== tab) out[name] = surface.tab;
   }
-  return names.sort().slice(0, MAX_PAGE_CONTEXT_TOOLS);
+  return out;
 }
 
 /** The first and last day of the month `date` (YYYY-MM-DD) falls in, or undefined if it is not such a date. */

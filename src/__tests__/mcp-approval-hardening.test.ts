@@ -1,3 +1,4 @@
+// @invariant NN-03 NN-04
 import { describe, expect, test, beforeEach, afterEach } from 'bun:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -85,7 +86,8 @@ describe('WebMCP/HTTP-MCP approval hardening', () => {
       transport === 'http-mcp'
         ? { userId: owner.userId, role: owner.role, profile: 'test', origin: HTTP_MCP_ORIGIN, sessionGeneration: `tok:${crypto.randomUUID()}` }
         : testScope({ userId: owner.userId, role: owner.role });
-    const grants = grantTools(db, scope, ['categorize_transaction']);
+    // Granted in Agent access (a tab); an outside client of the same user uses the same profile-wide grant.
+    const grants = grantTools(db, testScope({ userId: owner.userId, role: owner.role }), ['categorize_transaction']);
     const result = await callTool(db, scope, grants.categorize_transaction, 'categorize_transaction', { id, category: newCategory }, transport === 'http-mcp' ? 'http-mcp' : 'imperative');
     if (!result.ok || result.kind !== 'operation') throw new Error(`prepare failed: ${JSON.stringify(result)}`);
     return result.operation;
@@ -290,9 +292,9 @@ describe('WebMCP/HTTP-MCP approval hardening', () => {
 
       // An admin can grant again; the new grant is bound to them.
       expect((await grantVia(adminToken, 'tab-2', ['categorize_transaction'])).status).toBe(200);
-      expect(listGrantsForSession(db, S('tab-2')).map((g) => g.user_id)).toEqual([setup.user.id]);
+      expect([...new Set(listGrantsForSession(db, S('tab-2')).map((g) => g.user_id))]).toEqual([setup.user.id]);
       const regranted = mintTestToken(db, ['categorize_transaction'], { userId: setup.user.id, role: 'admin', authEnabled: true });
-      expect(await mcpTools(regranted.token)).toEqual(['categorize_transaction']);
+      expect(await mcpTools(regranted.token)).toEqual(['categorize_transaction', 'get_operation_result']);
     });
 
     test('PATCH /api/auth/config turning auth on revokes the same way; re-sending "on" while on revokes nothing', async () => {
@@ -417,7 +419,8 @@ describe('WebMCP/HTTP-MCP approval hardening', () => {
       // external client; and a pending write prepared under one of their grants.
       expect((await grantVia(opsToken, 'ops-tab', ['categorize_transaction', 'search_transactions'])).status).toBe(200);
       const client = mintTestToken(db, ['categorize_transaction', 'search_transactions'], { userId: ops.id, role: 'admin', authEnabled: true });
-      expect(await mcpTools(client.token)).toEqual(['categorize_transaction', 'search_transactions']);
+      // get_operation_result comes along with the write tool (auth is on).
+      expect(await mcpTools(client.token)).toEqual(['categorize_transaction', 'get_operation_result', 'search_transactions']);
       const op = await prepareAs({ userId: ops.id, role: 'admin' }, 'http-mcp', txnId());
       // Someone else's grant must survive.
       expect((await grantVia(adminToken, 'admin-tab', ['search_transactions'])).status).toBe(200);
@@ -481,13 +484,15 @@ describe('WebMCP/HTTP-MCP approval hardening', () => {
       return { ...users, adminGrants, viewerGrants, sharedAdmin, sharedViewer };
     }
 
-    test("GET: a viewer does not see an admin's grants; an admin sees everyone's", async () => {
+    test("GET: a viewer sees only their own grants, from whatever session; an admin sees everyone's", async () => {
       const { adminToken, viewerToken, viewer, admin } = await setupGrants();
-      expect(await grantsVia(viewerToken, 'admin-tab')).toEqual([]);
-      expect((await grantsVia(viewerToken, 'shared')).map((g) => userOf(g.id))).toEqual([viewer.id]);
-      expect((await grantsVia(viewerToken, 'viewer-tab')).map((g) => userOf(g.id))).toEqual([viewer.id]);
-      expect((await grantsVia(adminToken, 'viewer-tab')).map((g) => userOf(g.id))).toEqual([viewer.id]);
-      expect((await grantsVia(adminToken, 'shared')).map((g) => userOf(g.id)).sort()).toEqual([admin.id, viewer.id].sort());
+      // Grants are per user within the profile, not per session: every session id gives the same answer.
+      for (const session of ['admin-tab', 'shared', 'viewer-tab']) {
+        const mine = await grantsVia(viewerToken, session);
+        expect([...new Set(mine.map((g) => userOf(g.id)))]).toEqual([viewer.id]);
+        expect(mine.map((g) => g.tool_name).sort()).toEqual(['get_spending_summary', 'search_transactions']);
+      }
+      expect([...new Set((await grantsVia(adminToken, 'viewer-tab')).map((g) => userOf(g.id)))].sort()).toEqual([admin.id, viewer.id].sort());
     });
 
     test("DELETE: a viewer revoking an admin's grant gets 404 and the grant is unchanged", async () => {
@@ -506,15 +511,13 @@ describe('WebMCP/HTTP-MCP approval hardening', () => {
       expect(live('viewer-tab')).toEqual([]);
     });
 
-    test("revoke-session: a viewer revokes only their own grants in that session", async () => {
+    test("revoke-session (revoke all): a viewer revokes only their own grants, everywhere", async () => {
       const { viewerToken, adminGrants, sharedAdmin } = await setupGrants();
-      const other = await call('/api/mcp/grants/revoke-session', viewerToken, 'POST', {}, S('admin-tab'));
-      expect(((await other.json()) as { revoked: number }).revoked).toBe(0);
-      expect(live('admin-tab').sort()).toEqual(adminGrants.map((g) => g.id).sort());
-
-      const shared = await call('/api/mcp/grants/revoke-session', viewerToken, 'POST', {}, S('shared'));
-      expect(((await shared.json()) as { revoked: number }).revoked).toBe(1);
+      const res = await call('/api/mcp/grants/revoke-session', viewerToken, 'POST', {}, S('admin-tab'));
+      expect(((await res.json()) as { revoked: number }).revoked).toBe(2); // viewer-tab and shared
+      expect(live('viewer-tab')).toEqual([]);
       expect(live('shared')).toEqual([sharedAdmin[0].id]);
+      expect(live('admin-tab').length).toBeGreaterThanOrEqual(adminGrants.length);
     });
 
     test('revoke-session started unauthenticated while auth was off is refused once auth is on', async () => {
@@ -528,11 +531,12 @@ describe('WebMCP/HTTP-MCP approval hardening', () => {
       expect(live('admin-tab')).toHaveLength(1);
     });
 
-    test('revoke-session: an admin revokes every grant in the session', async () => {
+    test('revoke-session (revoke all): an admin revokes every grant in the profile', async () => {
       const { adminToken } = await setupGrants();
       const res = await call('/api/mcp/grants/revoke-session', adminToken, 'POST', {}, S('shared'));
-      expect(((await res.json()) as { revoked: number }).revoked).toBe(2);
-      expect(live('shared')).toEqual([]);
+      // admin-tab: 2 + get_operation_result companion; viewer-tab: 1; shared: 2.
+      expect(((await res.json()) as { revoked: number }).revoked).toBe(6);
+      for (const session of ['shared', 'admin-tab', 'viewer-tab']) expect(live(session)).toEqual([]);
     });
   });
 });

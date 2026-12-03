@@ -44,7 +44,10 @@ export function buildChatRequest(
   priorTurns: ReadonlyArray<{ q: string; a: string }> = [],
 ): ChatRequest {
   const body: ChatRequest = { query };
+  // No session yet means the tab shows an empty conversation, so the server must not replay an earlier one into the
+  // model's prompt (a model that sees old turns answers from them instead of calling a tool).
   if (sessionId) body.sessionId = sessionId;
+  else body.newSession = true;
 
   if (mentions.length > 0) {
     body.mentions = mentions.slice(0, CHAT_MAX_MENTIONS).map(({ type, id, key, label }) => ({

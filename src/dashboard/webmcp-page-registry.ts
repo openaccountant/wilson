@@ -10,8 +10,12 @@
  *
  * It also carries the page tools' handlers (P3). The bridge owns `registerTool`; React owns what a page tool does.
  * A tab registers its handlers while it is mounted (`registerHandler`, aborted on unmount) and the provider says
- * which tab shows (`setActiveTab`), so the bridge can register a tab's tools only while that tab shows and a handler
- * is there, and a call that arrives after the tab is gone finds no handler instead of touching unmounted state.
+ * which tab shows (`setActiveTab`). Every granted tool is registered on every tab: a call to a tab's tool from another
+ * tab first opens that tab (`navigate`, the same route `open_tab` takes), then finds the handler the tab mounted. A
+ * declarative form registers a handler too (its "stand-in runner"): while the form is not showing, the bridge registers
+ * an imperative stand-in under the form's name, which opens the tab and submits through that runner; while the form
+ * shows, the stand-in is unregistered (`setStandIns`) and only then does the form carry its tool attributes, so one name
+ * is never registered twice.
  *
  * Both bundles contain their own copy of this module, so the registry is a singleton on `window`
  * (`__wilsonPageTools`), not on the module. Import-free and DOM-free: Bun.build bundles it for the bridge,
@@ -33,7 +37,7 @@ export interface LiveToolInfo {
   policy?: 'allow' | 'ask';
   /** The catalog's JSON Schema: types for coercing form values, descriptions for `toolparamdescription`. */
   inputSchema: unknown;
-  /** `global`, or `{ tab }` for a tool that exists only while that tab shows. Absent: global. */
+  /** `global`, or `{ tab }` for a tool that belongs to one tab (calling it from another tab opens that one). Absent: global. */
   surface?: 'global' | { tab: string };
   /** `imperative` tools are registered by the bridge, `declarative` ones are exposed by their form. Absent: imperative. */
   exposure?: 'imperative' | 'declarative';
@@ -45,7 +49,22 @@ export interface LiveToolInfo {
  * `signal` aborts when the agent gives up or the tab goes away.
  */
 export interface PageToolHandler {
-  (args: Record<string, unknown>, ctx: { signal: AbortSignal; pageData?: unknown }): Promise<unknown>;
+  (args: Record<string, unknown>, ctx: PageToolContext): Promise<unknown>;
+}
+
+export interface PageToolContext {
+  signal: AbortSignal;
+  pageData?: unknown;
+  /**
+   * Only for a declarative form's stand-in runner: the one server call (grant, policy, card, audit) the agent's call
+   * makes, already bound to the tool, the grant and the agent call. The runner submits through it.
+   */
+  callServer?: (args: Record<string, unknown>) => Promise<unknown>;
+}
+
+/** A refusal as an agent reads it (mirrors `ToolErrorResult`; this module stays import-free). */
+export interface NavigateRefusal {
+  error: { code: string; message: string };
 }
 
 /** A registered handler. `tab` is a dashboard tab id, or `global` for one that lives as long as the app. */
@@ -96,6 +115,20 @@ export interface PageRegistry {
    * `open_tab` waits on it so its answer is true by the time the agent reads it.
    */
   whenSettled?: () => Promise<void>;
+  /**
+   * Set by React (the provider): open `tab` exactly as `open_tab` does (the route a click takes, the agent guard, wait
+   * for the tab to show and for the registrations to settle). Resolves undefined once it shows, or with the refusal
+   * (never into Settings, never out of it) without moving anything.
+   */
+  navigate?: (tab: string, signal: AbortSignal) => Promise<NavigateRefusal | undefined>;
+  /** Set by React: the refusal `navigate` would answer for `tab` right now, without moving anything. */
+  navigateRefusal?: (tab: string) => NavigateRefusal | undefined;
+  /**
+   * Bridge only: the declarative tools whose imperative stand-in is registered right now. A form whose name is in it
+   * carries no tool attributes (one name, one registration). Notifies only when it changed.
+   */
+  setStandIns(names: Iterable<string>): void;
+  isStandIn(name: string): boolean;
 }
 
 export const REGISTRY_WINDOW_KEY = '__wilsonPageTools';
@@ -121,6 +154,7 @@ function createRegistry(): PageRegistry {
   const subscribers = new Set<() => void>();
   const handlers = new Map<string, PageHandlerEntry>();
   let active: string | undefined;
+  let standIns = new Set<string>();
 
   const notify = () => {
     for (const fn of [...subscribers]) {
@@ -168,6 +202,13 @@ function createRegistry(): PageRegistry {
       notify();
     },
     activeTab: () => active,
+    setStandIns(names) {
+      const next = new Set(names);
+      if (next.size === standIns.size && [...next].every((n) => standIns.has(n))) return;
+      standIns = next;
+      notify();
+    },
+    isStandIn: (name) => standIns.has(name),
     registerHandler(name, tab, handler, signal) {
       if (signal.aborted) return;
       const entry: PageHandlerEntry = { tab, handler, signal };

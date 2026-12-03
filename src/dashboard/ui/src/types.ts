@@ -239,6 +239,8 @@ export interface ChatResponse {
   serverHost?: string | null;
   /** True when the turn failed (model unreachable, deadline, no answer): `answer` is the error text and the bubble gets no provenance badge (#177). */
   failed?: boolean;
+  /** True when the Agent access switch is off: the turn was not run and `answer` says so (src/dashboard/chat.ts). */
+  agentAccessOff?: boolean;
 }
 
 // "@" mention wire format for POST /api/chat (validated + re-resolved from the
@@ -258,6 +260,8 @@ export interface Mention {
 export interface ChatRequest {
   query: string;
   sessionId?: string;
+  /** The tab shows an empty conversation (first message, or "+ New Chat"): the server starts a new one too. */
+  newSession?: true;
   mentions?: Mention[];
   /**
    * On-device browser-subagent notes for the server agent (specs/browser-subagent.md
@@ -531,6 +535,8 @@ export interface CatalogModel {
   providerName: string;
   isLocal: boolean;
   cached: boolean;
+  /** False when `cached` couldn't be checked (Ollama didn't answer); absent from older servers. */
+  installKnown?: boolean;
   downloadSize: string | null;
 }
 

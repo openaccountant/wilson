@@ -1,13 +1,54 @@
 /**
  * Shared browser-side constants for the WebMCP gate — deliberately the only
  * file both the in-page bridge (src/dashboard/webmcp-bridge.ts) and the React
- * dashboard build (via the @webmcp-session alias) import, so the sessionStorage
+ * dashboard build (via the @webmcp-session alias) import, so the agent-session
  * key and the panel-open event name can never drift between the two bundles.
  * Zero imports; safe to bundle for the browser and to import from root tests.
  */
 
-/** Per-tab agent-session key: sessionStorage is never shared across tabs, so two tabs get independent grants. */
+/**
+ * Agent-session key, in localStorage: every Wilson tab and window of this browser shares one agent session, so a
+ * grant made once is live in every tab, including one an agent opens itself, until it is revoked or expires.
+ */
 export const WILSON_MCP_SESSION_KEY = 'wilson_mcp_session_generation';
+
+/** The slice of `Storage` the session id needs, so a test can stand in a fake one. */
+export interface SessionIdStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+/**
+ * This browser's agent-session id (created on first use). Shared by every tab through localStorage; falls back to
+ * sessionStorage (this tab only) where localStorage is blocked, and to a fresh id where both are.
+ */
+export function agentSessionId(
+  stores: Array<SessionIdStorage | undefined> = [safeStorage('localStorage'), safeStorage('sessionStorage')],
+  newId: () => string = () => crypto.randomUUID(),
+): string {
+  for (const store of stores) {
+    if (!store) continue;
+    try {
+      let id = store.getItem(WILSON_MCP_SESSION_KEY);
+      if (!id) {
+        id = newId();
+        store.setItem(WILSON_MCP_SESSION_KEY, id);
+      }
+      return id;
+    } catch {
+      // Blocked or full: try the next store.
+    }
+  }
+  return newId();
+}
+
+function safeStorage(name: 'localStorage' | 'sessionStorage'): SessionIdStorage | undefined {
+  try {
+    return (globalThis as Record<string, unknown>)[name] as SessionIdStorage | undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /** CustomEvent the React UI dispatches to ask the bridge to open its Agent access (grant) panel. */
 export const WILSON_OPEN_AGENT_PANEL_EVENT = 'wilson:open-agent-panel';

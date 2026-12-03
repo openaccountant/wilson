@@ -1,13 +1,9 @@
 import { detectFormat, type BankType } from './detect-bank.js';
-import { parseChaseCSV } from './parsers/chase.js';
-import { parseAmexCSV } from './parsers/amex.js';
-import { parseBofA } from './parsers/bofa.js';
-import { parseGenericCSV } from './parsers/generic.js';
-import { parseOfx } from './parsers/ofx.js';
-import { parseQif } from './parsers/qif.js';
+import { parseStatement } from './parse-statement.js';
 import type { ParsedTransaction } from './parsers/chase.js';
+import type { DetectedFormat, ImportParseOptions } from './parsers/report.js';
 
-export type { ParsedTransaction, BankType };
+export type { ParsedTransaction, BankType, DetectedFormat, ImportParseOptions };
 
 /**
  * Browser-safe helpers shared by the dashboard's statement importer (the UI
@@ -27,50 +23,31 @@ export interface ParsedStatement {
   dateRange: { start: string; end: string };
   /** Net total of the statement (sum of signed amounts). */
   total: number;
+  /**
+   * Problems that did not stop the parse but may mean the rows are wrong or
+   * incomplete — an ambiguous date order or number format, rows left out. The
+   * preview must show these before the user commits.
+   */
+  warnings: string[];
+  /** The number format and date order the file was read with, and whether each was detected or assumed. */
+  detectedFormat: DetectedFormat;
 }
 
 /**
  * Parse raw statement text (CSV/OFX/QIF) in the browser.
  *
  * Byte-faithful to steps 3–4 of importSingleFile in csv-import.ts — same
- * detectFormat, same parser switch (minus the CLI's `bank` override flag) — so
- * the preview always agrees with the CLI on which parser runs. Throws when a
+ * detectFormat, same parser switch (parseStatement; minus the CLI's `bank`
+ * override flag) — so the preview always agrees with the CLI on which parser
+ * runs. `options` overrides the detected date order / decimal separator. Throws when a
  * parser rejects the content; callers must also treat an empty transactions
  * array as a parse failure. Nothing here touches the network.
  */
-export function parseStatementContent(content: string): ParsedStatement {
+export function parseStatementContent(content: string, options: ImportParseOptions = {}): ParsedStatement {
   const detected = detectFormat(content);
   const bank: BankType = detected.bank ?? 'generic';
 
-  let transactions: ParsedTransaction[];
-  switch (detected.format) {
-    case 'ofx':
-      transactions = parseOfx(content);
-      break;
-    case 'qif':
-      transactions = parseQif(content);
-      break;
-    case 'csv':
-      switch (bank) {
-        case 'chase':
-          transactions = parseChaseCSV(content);
-          break;
-        case 'amex':
-          transactions = parseAmexCSV(content);
-          break;
-        case 'bofa':
-        case 'bofa-cc':
-          transactions = parseBofA(content);
-          break;
-        default:
-          transactions = parseGenericCSV(content);
-          break;
-      }
-      break;
-    default:
-      transactions = parseGenericCSV(content);
-      break;
-  }
+  const { transactions, warnings, detected: detectedFormat } = parseStatement(detected.format, bank, content, options);
 
   const dates = transactions.map((t) => t.date).sort();
   return {
@@ -79,6 +56,8 @@ export function parseStatementContent(content: string): ParsedStatement {
     transactions,
     dateRange: { start: dates[0] ?? '', end: dates[dates.length - 1] ?? '' },
     total: transactions.reduce((sum, t) => sum + t.amount, 0),
+    warnings,
+    detectedFormat,
   };
 }
 

@@ -396,7 +396,7 @@ describe('S2 source guards: only a toolcancel and a rejected execute withdraw ca
     expect(bridge).toMatch(/type: 'execute-rejected', call/);
     expect(bridge).toMatch(/ledger\.beginCall\(name\)/);
     // An imperative or page call hands its identity to the server call; a declarative one only when the form says it is the agent's.
-    expect(bridge).toMatch(/executeServerTool\(\(\) => callWithGrant\(tool\.name, args, 'imperative', options\?\.signal, call\)\)/);
+    expect(bridge).toMatch(/executeServerTool\(\(\) => callWithGrant\(tool\.name, args \?\? \{\}, 'imperative', callSignal\(options\), call\)\)/);
     expect(bridge).toMatch(/transport: 'page', agentCall: call/);
     expect(bridge).toMatch(/opts\.agentCall !== true\) return callWithGrant/);
   });

@@ -15,7 +15,7 @@ import { AgentRunnerController } from '../controllers/index.js';
 import { createTestDb, ensureTestProfile } from './helpers.js';
 import { handleChatMessage, initChatSession } from '../dashboard/chat.js';
 import { saveConfig, setSetting } from '../utils/config.js';
-import { availabilityHint, catalogOptionLabel, pointsToModelSettings, MODELS_SETTINGS_LABEL } from '../dashboard/ui/src/lib/modelSetup.js';
+import { availabilityHint, catalogOptionLabel, isAdvancedTask, taskDescription, pointsToModelSettings, MODELS_SETTINGS_LABEL } from '../dashboard/ui/src/lib/modelSetup.js';
 
 /**
  * Fresh install, configured local model not pulled in Ollama (#182, #189):
@@ -168,6 +168,19 @@ describe('buildModelTaskRows availability (#189)', () => {
     expect(spy).not.toHaveBeenCalled();
     const qwen = catalog.find((m) => m.id === 'ollama:qwen3:8b');
     if (qwen) expect(qwen.cached).toBe(true);
+    for (const m of catalog) expect(m.installKnown).toBe(true);
+  });
+
+  test('buildModelCatalog: unreachable Ollama marks its entries unknown, not "not installed" (NN-09)', async () => {
+    const catalog = await buildModelCatalog(false, null);
+    for (const m of catalog) {
+      if (m.provider === 'ollama') {
+        expect(m.cached).toBe(false);
+        expect(m.installKnown).toBe(false);
+      } else {
+        expect(m.installKnown).toBe(true);
+      }
+    }
   });
 });
 
@@ -272,8 +285,22 @@ describe('catalogOptionLabel (#196)', () => {
     expect(catalogOptionLabel({ ...base, id: 'transformers:a/b', displayName: 'Tab', provider: 'transformers' }))
       .toBe('Tab (downloads on first use)');
   });
+  test('Ollama unreachable: says the install state is unknown, never "not installed" (NN-09)', () => {
+    const label = catalogOptionLabel({ ...base, installKnown: false, id: 'ollama:qwen3:8b', displayName: 'Qwen3 8B', provider: 'ollama' });
+    expect(label).toBe("Qwen3 8B (Ollama didn't answer — can't check if installed)");
+    expect(label).not.toContain('not installed');
+    expect(label).not.toContain('ollama pull');
+  });
   test('installed local and cloud models show the plain name', () => {
     expect(catalogOptionLabel({ ...base, cached: true, id: 'ollama:m', displayName: 'M', provider: 'ollama' })).toBe('M');
     expect(catalogOptionLabel({ ...base, isLocal: false, id: 'claude-x', displayName: 'C', provider: 'anthropic' })).toBe('C');
+  });
+});
+
+describe('Settings -> Models plain copy (#203)', () => {
+  test('every task row has a one-line description, and only the technical rows are advanced', () => {
+    const tasks = ['chat', 'categorization', 'entity-classification', 'embeddings'];
+    for (const t of tasks) expect(taskDescription(t).length).toBeGreaterThan(0);
+    expect(tasks.filter(isAdvancedTask)).toEqual(['entity-classification', 'embeddings']);
   });
 });

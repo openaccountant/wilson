@@ -1,4 +1,6 @@
 import { parse } from 'csv-parse/sync';
+import { parseAmount } from './amount.js';
+import { looksNumeric, unreadableAmounts, type ParseReport } from './report.js';
 
 export type BankType = 'chase' | 'amex' | 'generic' | 'bofa' | 'bofa-cc' | 'ofx' | 'qif' | 'monarch' | 'plaid' | 'firefly';
 
@@ -28,6 +30,11 @@ export interface ParsedTransaction {
  * This matches our internal convention, so amounts are kept as-is.
  */
 export function parseChaseCSV(content: string): ParsedTransaction[] {
+  return parseChaseCSVDetailed(content).transactions;
+}
+
+/** `parseChaseCSV` plus warnings about rows it had to leave out. Chase is a US format: month-first dates, decimal point. */
+export function parseChaseCSVDetailed(content: string): ParseReport {
   const records = parse(content, {
     columns: true,
     skip_empty_lines: true,
@@ -36,6 +43,7 @@ export function parseChaseCSV(content: string): ParsedTransaction[] {
   }) as Record<string, string>[];
 
   const transactions: ParsedTransaction[] = [];
+  const unreadable = unreadableAmounts();
 
   for (const row of records) {
     const rawDate = row['Transaction Date'] ?? '';
@@ -47,9 +55,10 @@ export function parseChaseCSV(content: string): ParsedTransaction[] {
     }
 
     const date = normalizeDate(rawDate);
-    const amount = parseFloat(rawAmount);
+    const amount = parseAmount(rawAmount);
 
     if (isNaN(amount)) {
+      if (looksNumeric(rawAmount)) unreadable.add(rawAmount);
       continue;
     }
 
@@ -61,7 +70,9 @@ export function parseChaseCSV(content: string): ParsedTransaction[] {
     });
   }
 
-  return transactions;
+  const warnings: string[] = [];
+  unreadable.flush(warnings);
+  return { transactions, warnings, detected: { decimal: '.', decimalSource: 'default', dateOrder: 'mdy', dateOrderSource: 'none' } };
 }
 
 /**

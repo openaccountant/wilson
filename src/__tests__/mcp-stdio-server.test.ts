@@ -128,14 +128,14 @@ describe('wilson --mcp-server (stdio round trip)', () => {
 
 async function connect(
   db: Database,
-  opts: { elicit?: 'accept' | 'decline'; allowChanges?: boolean; trustHostApproval?: boolean } = {}
+  opts: { elicit?: 'accept' | 'decline'; allowChanges?: boolean; trustHostApproval?: boolean; importFolders?: string[] } = {}
 ) {
   const server = buildStdioServer({
     db,
     profile: 'test',
     // Tests opt out explicitly; production defaults to off (see 'fail closed').
     allowChanges: 'allowChanges' in opts ? opts.allowChanges : true,
-    importFolders: [join(ROOT, 'data')],
+    importFolders: opts.importFolders ?? [join(ROOT, 'data')],
     trustHostApproval: opts.trustHostApproval,
     launchDashboard: async () => ({ url: 'http://127.0.0.1:3141', started: true, opened: false }),
   });
@@ -231,6 +231,52 @@ describe('buildStdioServer', () => {
     expect(missing.isError).toBe(true);
     expect(textOf(missing)).toContain('No file or folder');
     expect(auditRows(db, 'import_file')[0]).toEqual({ decision: 'denied_policy', error_code: 'outside_import_folders' });
+  });
+
+  test('import_file refuses an ambiguous date order until dateOrder is given, and takes a decimal override', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wilson-mcp-locale-'));
+    tempDirs.push(dir);
+    const ambiguous = join(dir, 'ambiguous.csv');
+    writeFileSync(ambiguous, 'Date,Description,Amount\n03/04/2026,Rent,-1200.00\n05/06/2026,Coffee,-4.50\n');
+    const german = join(dir, 'german.csv');
+    writeFileSync(german, 'Date;Description;Amount\n03.04.2026;Miete;-1.234,56\n05.04.2026;Kaffee;-4,50\n');
+
+    const assumedDb = createTestDb();
+    const assumed = await connect(assumedDb, { trustHostApproval: true, importFolders: [dir] });
+    const refused = await assumed.client.callTool({ name: 'import_file', arguments: { path: ambiguous } });
+    expect(refused.isError).toBe(true);
+    const first = jsonOf(refused);
+    expect(first.outcome).toBe('failed');
+    expect(first.transactionsImported).toBe(0);
+    const firstFile = (first.files as Array<{ status: string; message: string }>)[0];
+    expect(firstFile.status).toBe('failed');
+    expect(firstFile.message).toContain('could be read month-first or day-first');
+    expect(firstFile.message).toContain('March 4, 2026 or 3 April 2026');
+    expect(firstFile.message).toContain("dateOrder: 'dmy'");
+    expect((assumedDb.prepare('SELECT COUNT(*) AS n FROM transactions').get() as { n: number }).n).toBe(0);
+    const tool = (await assumed.client.listTools()).tools.find((t) => t.name === 'import_file');
+    expect(tool?.description).toContain('ask the user which order');
+
+    // A warning that does not block the import (ambiguous number format) still comes back per file.
+    const weak = join(dir, 'weak.csv');
+    writeFileSync(weak, 'Date,Description,Amount\n2026-04-03,Laptop,-1.234\n');
+    const warned = jsonOf(await assumed.client.callTool({ name: 'import_file', arguments: { path: weak } }));
+    const warnedFile = (warned.files as Array<{ warnings?: string[]; message: string }>)[0];
+    expect(warnedFile.warnings).toHaveLength(1);
+    expect(warnedFile.warnings![0]).toContain('Number format is ambiguous');
+    expect(warnedFile.message).toContain('WARNING');
+
+    const overrideDb = createTestDb();
+    const override = await connect(overrideDb, { trustHostApproval: true, importFolders: [dir] });
+    const second = jsonOf(await override.client.callTool({ name: 'import_file', arguments: { path: ambiguous, dateOrder: 'dmy' } }));
+    const secondFile = (second.files as Array<{ dateRange: unknown; warnings?: string[] }>)[0];
+    expect(secondFile.dateRange).toEqual({ start: '2026-04-03', end: '2026-06-05' });
+    expect(secondFile.warnings).toBeUndefined();
+
+    const third = jsonOf(await override.client.callTool({ name: 'import_file', arguments: { path: german, decimal: ',', dateOrder: 'dmy' } }));
+    expect(third.outcome).toBe('imported');
+    const amounts = (overrideDb.prepare(`SELECT amount FROM transactions WHERE description IN ('Miete', 'Kaffee') ORDER BY amount`).all() as { amount: number }[]).map((r) => r.amount);
+    expect(amounts).toEqual([-1234.56, -4.5]);
   });
 
   test('allowChanges=false offers only reads and the dashboard', async () => {

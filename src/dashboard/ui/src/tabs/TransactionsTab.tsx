@@ -7,128 +7,164 @@ import { useUrlState } from '@/hooks/useUrlState';
 import { api } from '@/api';
 import { formatAmount, formatDate } from '@/format';
 import { ImportStatementDialog, type ImportResponse } from '@/components/ImportStatementDialog';
+import { IMPORT_NOTICE_AUTO_DISMISS_MS, importBannerModel, type ImportBannerModel } from '@/lib/importToast';
 import { classifyWriteError, type WriteFailureKind } from '@/store/offline-writes';
 import { useDeclarativeTool } from '@/agent/useDeclarativeTool';
 import { useWebMcpPageTools } from '@/agent/useWebMcpPageTools';
 import { usePageContext } from '@/agent/WebMcpProvider';
 import { dateOutsideRange, monthBoundsOf, pollUntil } from '@webmcp-page-tools';
 import { armPageGuard, scrollForAgent } from '@/agent/agentGuard';
-import { buildCategoryOptions } from '@declarative-submit';
-import type { Transaction, Entity, CategoryRow } from '@/types';
+import {
+  canEditTransactions,
+  importEntry,
+  rangeCoveringImport,
+  accountCellLabel,
+  categoryPickerOptions,
+  categoryPickerValue,
+  categoryPatchBody,
+  accountPatchBody,
+  isSavedCell,
+  savedAnnouncement,
+  SAVED_NOTICE_MS,
+  type PickerOption,
+  type SavedCell,
+  type WriteAuthStatus,
+} from '@/lib/transactionEditing';
+import { BadgeSlot, PickerSaveStatus } from '@/components/TransactionCellStatus';
+import { categoryChoices, matchesCategoryFilter, UNCATEGORIZED_LABEL } from '@/lib/categoryOptions';
+import type { Transaction, Entity, CategoryRow, Account } from '@/types';
 
-/** Confidence at or above which the categorize tool auto-assigns (src/tools/categorize). */
-const CONFIDENCE_REVIEW_THRESHOLD = 0.7;
-
-function ConfidenceBadge({ tx }: { tx: Transaction }) {
-  if (tx.user_verified) {
-    return (
-      <span
-        title="Verified by you"
-        className="inline-block text-[10px] px-1.5 py-0.5 rounded border border-green/40 bg-green/10 text-green"
-      >
-        verified
-      </span>
-    );
-  }
-  if (tx.category_confidence == null) return null;
-  const low = tx.category_confidence < CONFIDENCE_REVIEW_THRESHOLD;
-  return (
-    <span
-      title={
-        low
-          ? 'Low model confidence \u2014 worth reviewing'
-          : 'Model confidence'
-      }
-      className={`inline-block text-[10px] px-1.5 py-0.5 rounded border font-mono ${
-        low
-          ? 'border-yellow/40 bg-yellow/10 text-yellow'
-          : 'border-border bg-border-muted/60 text-text-muted'
-      }`}
-    >
-      {Math.round(tx.category_confidence * 100)}%
-    </span>
-  );
-}
-
-function EntityCell({
+/**
+ * One inline picker cell (a writer's human edit, sent straight to PATCH /api/transactions/:id; NN-03 covers agent
+ * mutations only, so no approval card). The select is controlled by the row's value, so a failed save reverts on
+ * its own: `onSaved` (the refetch) fires only on success. `saved` comes back down from the tab once it has, and
+ * the cell says "Saved" for a few seconds (#204).
+ */
+function RowPicker({
   txId,
-  entityId,
-  entities,
-  onUpdate,
+  value,
+  options,
+  emptyLabel,
+  emptyDisabled,
+  label,
+  body,
+  saved,
+  onSaved,
+  maxWidth = 'max-w-[140px]',
 }: {
   txId: number;
-  entityId: number | null;
-  entities: Entity[];
-  onUpdate: (txId: number, entityId: number | null) => void;
+  value: string;
+  options: PickerOption[];
+  /** The '' option's text ('--', 'Uncategorized'). */
+  emptyLabel: string;
+  /** The '' option is shown only while it is the value and can't be chosen. */
+  emptyDisabled?: boolean;
+  label: string;
+  body: (value: string) => Record<string, unknown>;
+  /** This cell's edit just saved (`isSavedCell`). */
+  saved: boolean;
+  onSaved: (cell: SavedCell) => void;
+  maxWidth?: string;
 }) {
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<WriteFailureKind | null>(null);
 
-  async function handleChange(value: string) {
-    const newEntityId = value === '' ? null : Number(value);
+  async function handleChange(next: string) {
     setSaving(true);
     setSaveError(null);
     try {
       await api(`/api/transactions/${txId}`, {
         method: 'PATCH',
-        body: JSON.stringify({ entity_id: newEntityId }),
+        body: JSON.stringify(body(next)),
       });
-      onUpdate(txId, newEntityId);
+      const choice = next === '' ? emptyLabel : options.find((o) => o.value === next)?.label ?? next;
+      onSaved({ txId, field: label, choice });
     } catch (err) {
-      // Offline (or otherwise failed) assignments surface an explicit state
-      // instead of failing silently; the controlled select self-reverts because
-      // onUpdate only fires on success.
+      // Offline (or otherwise failed) edits surface an explicit state instead of failing silently.
       setSaveError(classifyWriteError(err));
     } finally {
       setSaving(false);
     }
   }
 
-  if (entities.length <= 1) {
-    const entity = entities.find((e) => e.id === entityId);
+  return (
+    <div className="flex flex-col gap-0.5">
+      <select
+        value={value}
+        aria-label={label}
+        onChange={(e) => handleChange(e.target.value)}
+        disabled={saving}
+        aria-busy={saving || undefined}
+        // A resting border, so the cell reads as a control and not as plain text with an arrow (#204).
+        className={`bg-transparent border border-border hover:border-text-muted rounded px-1 py-0.5 min-h-6 min-w-24 text-xs text-text-secondary cursor-pointer focus:outline-none focus:border-green disabled:opacity-50 w-full ${maxWidth}`}
+      >
+        {(value === '' || !emptyDisabled) && (
+          <option value="" disabled={emptyDisabled}>
+            {emptyLabel}
+          </option>
+        )}
+        {options.map((o) => (
+          <option key={o.value} value={o.value}>
+            {o.label}
+          </option>
+        ))}
+      </select>
+      <PickerSaveStatus saved={saved && !saving} error={saveError} />
+    </div>
+  );
+}
+
+function EntityCell({
+  tx,
+  entities,
+  canEdit,
+  savedCell,
+  onSaved,
+}: {
+  tx: Transaction;
+  entities: Entity[];
+  canEdit: boolean;
+  savedCell: SavedCell | null;
+  onSaved: (cell: SavedCell) => void;
+}) {
+  if (entities.length <= 1 || !canEdit) {
+    const entity = entities.find((e) => e.id === tx.entity_id);
     return (
       <span className="text-text-muted text-xs">{entity?.name ?? '--'}</span>
     );
   }
-
   return (
-    <div className="flex flex-col gap-0.5">
-      <select
-        value={entityId ?? ''}
-        onChange={(e) => handleChange(e.target.value)}
-        disabled={saving}
-        className="bg-transparent border border-transparent hover:border-border rounded px-1 py-0.5 text-xs text-text-secondary cursor-pointer focus:outline-none focus:border-green disabled:opacity-50 w-full max-w-[120px]"
-      >
-        <option value="">--</option>
-        {entities.map((e) => (
-          <option key={e.id} value={e.id}>
-            {e.name}
-          </option>
-        ))}
-      </select>
-      {saveError === 'requires-connection' && (
-        <span className="text-[10px] leading-tight text-amber-500">
-          Requires connection — assignment not saved
-        </span>
-      )}
-      {saveError === 'failed' && (
-        <span className="text-[10px] leading-tight text-red">Save failed</span>
-      )}
-    </div>
+    <RowPicker
+      txId={tx.id}
+      value={tx.entity_id == null ? '' : String(tx.entity_id)}
+      options={entities.map((e) => ({ value: String(e.id), label: e.name }))}
+      emptyLabel="--"
+      label="Entity"
+      body={(v) => ({ entity_id: v === '' ? null : Number(v) })}
+      saved={isSavedCell(savedCell, tx.id, 'Entity')}
+      onSaved={onSaved}
+      maxWidth="max-w-[120px]"
+    />
   );
+}
+
+/** What a writer's row pickers list; null for a viewer (NN-04: read-only, no editors). */
+interface RowEditing {
+  categoryRows: CategoryRow[];
+  accounts: Account[];
 }
 
 function TxTableHead({ entities }: { entities: Entity[] }) {
   return (
     <thead className="sticky top-0 bg-surface-raised z-10">
       <tr className="border-b border-border text-text-secondary text-xs uppercase tracking-wide">
-        <th className="text-left px-4 py-3 font-medium">Date</th>
-        <th className="text-left px-4 py-3 font-medium">Description</th>
-        <th className="text-right px-4 py-3 font-medium">Amount</th>
-        <th className="text-left px-4 py-3 font-medium">Category</th>
-        <th className="text-left px-4 py-3 font-medium">Account</th>
+        <th className="text-left px-2 sm:px-4 py-3 font-medium">Date</th>
+        <th className="text-left px-2 sm:px-4 py-3 font-medium">Description</th>
+        <th className="text-right px-2 sm:px-4 py-3 font-medium">Amount</th>
+        <th className="text-left px-2 sm:px-4 py-3 font-medium">Category</th>
+        <th className="text-left px-2 sm:px-4 py-3 font-medium">Account</th>
         {entities.length > 1 && (
-          <th className="text-left px-4 py-3 font-medium">Entity</th>
+          <th className="text-left px-2 sm:px-4 py-3 font-medium">Entity</th>
         )}
       </tr>
     </thead>
@@ -138,13 +174,21 @@ function TxTableHead({ entities }: { entities: Entity[] }) {
 function TxRow({
   tx,
   entities,
-  onUpdate,
+  accounts,
+  editing,
+  savedCell,
+  onSaved,
   score,
   highlighted,
 }: {
   tx: Transaction;
   entities: Entity[];
-  onUpdate: (txId: number, entityId: number | null) => void;
+  accounts: Account[];
+  editing: RowEditing | null;
+  /** The cell whose edit just saved, when it is one of this row's. */
+  savedCell: SavedCell | null;
+  /** A picker saved: refetch the rows and mark the cell. */
+  onSaved: (cell: SavedCell) => void;
   /** Cosine similarity in [-1, 1] — present only on semantic matches. */
   score?: number;
   /** The row a drill-down 'Open in Transactions' link pointed at (URL `txn`), or one an agent asked to show (`open_transaction`). */
@@ -159,12 +203,13 @@ function TxRow({
         highlighted ? 'bg-green/10 outline outline-1 outline-green/40' : ''
       }`}
     >
-      <td className="px-4 py-3 text-text-secondary font-mono text-xs whitespace-nowrap">
+      <td className="px-2 sm:px-4 py-3 text-text-secondary font-mono text-xs whitespace-nowrap">
         {formatDate(tx.date)}
       </td>
-      <td className="px-4 py-3 text-text">
+      {/* Phone: a narrow, wrapping description keeps Amount on screen; Category and Account scroll (first-timer, 2026-10-25). */}
+      <td className="px-2 sm:px-4 py-3 text-text">
         <div className="flex items-center gap-2">
-          <span className="truncate max-w-[300px]">
+          <span className="max-w-[9rem] break-words sm:truncate sm:max-w-[300px]">
             {tx.merchant_name ?? tx.description}
           </span>
           {/* SQLite hands back 0/1, not a boolean — `0 && …` would render a literal "0". */}
@@ -183,39 +228,70 @@ function TxRow({
           )}
         </div>
         {tx.merchant_name && tx.description !== tx.merchant_name && (
-          <div className="text-xs text-text-muted truncate max-w-[300px]">
+          <div className="text-xs text-text-muted max-w-[9rem] break-words sm:truncate sm:max-w-[300px]">
             {tx.description}
           </div>
         )}
       </td>
       <td
-        className={`px-4 py-3 text-right font-mono whitespace-nowrap ${
+        className={`px-2 sm:px-4 py-3 text-right font-mono whitespace-nowrap ${
           tx.amount < 0 ? 'text-red' : 'text-green'
         }`}
       >
         {formatAmount(tx.amount)}
       </td>
-      <td className="px-4 py-3 text-text-secondary text-xs">
-        {tx.category_detailed ?? tx.category ? (
+      <td className="px-2 sm:px-4 py-3 text-text-secondary text-xs">
+        {editing ? (
+          <div className="flex items-center gap-1.5">
+            {/* '' is Uncategorized: choosing it clears the category and the verified flag (#200). */}
+            <RowPicker
+              txId={tx.id}
+              value={categoryPickerValue(tx.category)}
+              options={categoryPickerOptions(editing.categoryRows, tx.category)}
+              emptyLabel={UNCATEGORIZED_LABEL}
+              label="Category"
+              body={categoryPatchBody}
+              saved={isSavedCell(savedCell, tx.id, 'Category')}
+              onSaved={onSaved}
+            />
+            <BadgeSlot tx={tx} />
+          </div>
+        ) : tx.category_detailed ?? tx.category ? (
           <span className="inline-flex items-center gap-1.5">
             {tx.category_detailed ?? tx.category}
-            <ConfidenceBadge tx={tx} />
+            <BadgeSlot tx={tx} />
           </span>
         ) : (
-          <span className="text-text-muted">Uncategorized</span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="text-text-muted">{UNCATEGORIZED_LABEL}</span>
+            <BadgeSlot tx={tx} />
+          </span>
+        )}
+        {editing && tx.category_detailed && tx.category_detailed !== tx.category && (
+          <div className="text-[10px] text-text-muted truncate max-w-[160px]" title="Category from the statement">
+            {tx.category_detailed}
+          </div>
         )}
       </td>
-      <td className="px-4 py-3 text-text-secondary text-xs">
-        {tx.account_name ?? <span className="text-text-muted">--</span>}
+      <td className="px-2 sm:px-4 py-3 text-text-secondary text-xs">
+        {editing && editing.accounts.length > 0 ? (
+          <RowPicker
+            txId={tx.id}
+            value={tx.account_id == null ? '' : String(tx.account_id)}
+            options={editing.accounts.map((a) => ({ value: String(a.id), label: a.name }))}
+            emptyLabel={tx.account_name ? `-- (${tx.account_name})` : '--'}
+            label="Account"
+            body={accountPatchBody}
+            saved={isSavedCell(savedCell, tx.id, 'Account')}
+            onSaved={onSaved}
+          />
+        ) : (
+          accountCellLabel(tx, accounts) ?? <span className="text-text-muted">--</span>
+        )}
       </td>
       {entities.length > 1 && (
-        <td className="px-4 py-3">
-          <EntityCell
-            txId={tx.id}
-            entityId={tx.entity_id}
-            entities={entities}
-            onUpdate={onUpdate}
-          />
+        <td className="px-2 sm:px-4 py-3">
+          <EntityCell tx={tx} entities={entities} canEdit={editing != null} savedCell={savedCell} onSaved={onSaved} />
         </td>
       )}
     </tr>
@@ -236,7 +312,8 @@ export function TransactionsTab() {
   const [categoryFilter, setCategoryFilter] = useState('');
   const [importOpen, setImportOpen] = useState(false);
   const [seedFile, setSeedFile] = useState<File | null>(null);
-  const [banner, setBanner] = useState('');
+  // The post-import banner (#201): `id` restarts the auto-hide timer when another import replaces it.
+  const [banner, setBanner] = useState<(ImportBannerModel & { id: number }) | null>(null);
   const [zoneDragOver, setZoneDragOver] = useState(false);
   const mirror = useMirrorStatus();
   const { dateRange, setDateRange, accountId, category: globalCategory, entityId } = useAppState();
@@ -267,15 +344,28 @@ export function TransactionsTab() {
   }, [highlightId, data]);
   const { data: entitiesData } = useApi<Entity[]>('/api/entities');
   const entities = useMemo(() => entitiesData ?? [], [entitiesData]);
+  const { data: accountsData } = useApi<Account[]>('/api/accounts');
+  const accounts = useMemo(() => accountsData ?? [], [accountsData]);
+  // Write controls follow the role (NN-04): a viewer gets plain text and a disabled import entry (#190).
+  const { data: authStatus } = useApi<WriteAuthStatus>('/api/auth/status');
+  const canEdit = canEditTransactions(authStatus);
+  const importButton = importEntry(authStatus);
 
   // Category rows (with ids) feed the filter's <select>: the agent-facing tool takes `category_id`, and option
   // labels go through the same safe-label rule as everything else an agent reads (threat T20).
+  // The list is the header's shared one (lib/categoryOptions, #200), Uncategorized first as id 0; a label only
+  // transactions carry has no id the agent form could name, so it stays a header-only choice.
   const { data: categoryRows } = useApi<CategoryRow[]>('/api/categories');
-  const categoryOptions = useMemo(() => buildCategoryOptions(categoryRows ?? []), [categoryRows]);
+  const filterChoices = useMemo(
+    () => (categoryRows ? categoryChoices(categoryRows, null).filter((c) => c.id !== null) : []),
+    [categoryRows],
+  );
+  const categoryOptions = useMemo(() => filterChoices.map((c) => ({ value: String(c.id), label: c.label })), [filterChoices]);
   const categoryIdFor = (name: string): string => {
-    const row = (categoryRows ?? []).find((c) => c.name === name);
-    return row ? String(row.id) : '';
+    const choice = filterChoices.find((c) => c.name === name);
+    return choice ? String(choice.id) : '';
   };
+  const categoryNameFor = (id: unknown): string => filterChoices.find((c) => c.id !== null && String(c.id) === String(id))?.name ?? '';
 
   // The filter bar is a declarative form (`fill_transaction_filters`, a page tool: a call changes what the user sees).
   // Humans keep filtering live as they type; an agent's submit is authorized by the server, which also reads the first
@@ -303,8 +393,7 @@ export function TransactionsTab() {
     afterServer: (args, server) => {
       setDraft(null);
       setSearch(typeof args.search === 'string' ? args.search : '');
-      const picked = (categoryRows ?? []).find((c) => c.id === args.category_id);
-      setCategoryFilter(picked ? picked.name : '');
+      setCategoryFilter(typeof args.category_id === 'number' ? categoryNameFor(args.category_id) : '');
       const start = typeof args.start === 'string' ? args.start : dateRange.startDate;
       const end = typeof args.end === 'string' ? args.end : dateRange.endDate;
       if (start !== dateRange.startDate || end !== dateRange.endDate) setDateRange({ startDate: start, endDate: end });
@@ -324,6 +413,10 @@ export function TransactionsTab() {
     else apply();
   };
   const filterCategoryOptions = filterForm.hold('categories', categoryOptions);
+  const editing = useMemo<RowEditing | null>(
+    () => (canEdit && categoryRows ? { categoryRows, accounts } : null),
+    [canEdit, categoryRows, accounts],
+  );
 
   // The category select lists every category (/api/categories), not just the ones in the loaded page, so a
   // filter whose category has no rows in the current range still shows as selected (the stale "All Categories"
@@ -338,7 +431,7 @@ export function TransactionsTab() {
         const desc = tx.description.toLowerCase();
         if (!merchant.includes(q) && !desc.includes(q)) return false;
       }
-      if (categoryFilter && tx.category !== categoryFilter) return false;
+      if (!matchesCategoryFilter(tx.category, categoryFilter)) return false;
       return true;
     });
   }, [data, search, categoryFilter]);
@@ -373,13 +466,13 @@ export function TransactionsTab() {
   const semanticResults = useMemo(() => {
     if (!semanticData) return [];
     return semanticData.results.filter((tx) => {
-      if (categoryFilter && tx.category !== categoryFilter) return false;
+      if (!matchesCategoryFilter(tx.category, categoryFilter)) return false;
       return true;
     });
   }, [semanticData, categoryFilter]);
 
   // ── Agent journey: open one transaction (`open_transaction`) ──────────────
-  // The bridge registers the tool only while this tab shows; the server has already authorized the call and read the
+  // The tool is registered on every tab (called elsewhere, it opens this one first); the server has already authorized the call and read the
   // row (`pageData`). The handler makes the row visible, then says whether it really is on screen.
   const [highlightedId, setHighlightedId] = useState<number | null>(null);
   const shownIds = useMemo(() => new Set((semanticActive ? semanticResults : filtered).map((t) => t.id)), [semanticActive, semanticResults, filtered]);
@@ -424,32 +517,37 @@ export function TransactionsTab() {
     return () => clearTimeout(timer);
   }, [highlightedId]);
 
+  // The cell whose inline edit just saved (#204): its picker says "Saved" and the live region announces it, briefly.
+  const [savedCell, setSavedCell] = useState<SavedCell | null>(null);
+  useEffect(() => {
+    if (!savedCell) return;
+    const timer = setTimeout(() => setSavedCell((cur) => (cur === savedCell ? null : cur)), SAVED_NOTICE_MS);
+    return () => clearTimeout(timer);
+  }, [savedCell]);
+
   usePageContext('transactions', {
     filters: { search, ...(categoryFilter ? { category: categoryFilter } : {}) },
     selection: { transactionId: highlightedId },
     visibleRows: shownIds.size,
   });
 
-  function handleEntityUpdate(txId: number, newEntityId: number | null) {
-    // Optimistically update local data
-    if (data) {
-      const tx = data.find((t) => t.id === txId);
-      if (tx) tx.entity_id = newEntityId;
-      refetch();
-    }
+  function handleRowSaved(cell: SavedCell) {
+    setSavedCell(cell);
+    refetch();
     // Semantic rows may not be on the loaded page — refresh them too so the
-    // entity cell reflects the update.
+    // edited cell reflects the update.
     semanticRefetch();
   }
 
   function openImporter() {
+    if (importButton.disabled) return;
     setSeedFile(null);
     setImportOpen(true);
   }
 
   function dropStatement(files: FileList | null) {
     const file = files?.[0];
-    if (!file) return;
+    if (!file || importButton.disabled) return;
     // One file at a time; extension/format validation (and the error path)
     // lives in the dialog, so an unsupported file shows its inline error.
     setSeedFile(file);
@@ -460,17 +558,20 @@ export function TransactionsTab() {
     setImportOpen(false);
     refetch();
     // Switch the visible window to the imported dates when the current range
-    // doesn't cover them (ISO strings compare lexicographically), so fresh rows
-    // aren't hidden under the default current-month filter.
-    if (
-      result.transactionsImported > 0 &&
-      result.dateRange &&
-      (dateRange.startDate > result.dateRange.start || dateRange.endDate < result.dateRange.end)
-    ) {
-      setDateRange({ startDate: result.dateRange.start, endDate: result.dateRange.end });
-    }
-    setBanner(result.message);
+    // doesn't cover them, so fresh rows aren't hidden under the default
+    // current-month filter.
+    const range = rangeCoveringImport(dateRange, result);
+    if (range) setDateRange(range);
+    setBanner((prev) => ({ ...importBannerModel(result), id: (prev?.id ?? 0) + 1 }));
   }
+
+  // Hides itself like the import toast; × dismisses it sooner.
+  const bannerId = banner?.id;
+  useEffect(() => {
+    if (bannerId === undefined) return;
+    const t = setTimeout(() => setBanner(null), IMPORT_NOTICE_AUTO_DISMISS_MS);
+    return () => clearTimeout(t);
+  }, [bannerId]);
 
   const modelMissing = semanticData != null && semanticData.modelReady === false;
   const coveragePartial = !modelMissing && semanticData != null && semanticData.indexed < semanticData.total;
@@ -478,9 +579,10 @@ export function TransactionsTab() {
   return (
     <div className="flex-1 flex flex-col overflow-hidden">
       {/* Fixed header + filters */}
-      <div className="shrink-0 p-6 pb-0 space-y-4">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-3">
+      <div className="shrink-0 p-3 sm:p-6 pb-0 sm:pb-0 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {/* max-sm:flex-1 (basis 0): the group stays beside the Import button whatever the count text length, so loading the count never wraps the button onto a new row. */}
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0 max-sm:flex-1">
             <h2 className="text-lg font-semibold text-text">Transactions</h2>
             {mirror.available && mirror.seeded && !mirror.online && (
               <span
@@ -490,44 +592,48 @@ export function TransactionsTab() {
                 Offline — showing synced data
               </span>
             )}
-            {data && (
-              <span className="text-xs text-text-muted font-mono">
-                {semanticActive
+            {/* Always mounted (non-breaking space until data lands) so a phone-width wrap reserves its line and the form below never jumps. */}
+            <span className="text-xs text-text-muted font-mono min-h-4 max-sm:basis-full">
+              {!data ? '\u00a0' : (semanticActive
                   ? semanticLoading
                     ? 'searching…'
                     : semanticError
                       ? 'semantic search failed'
                       : `${semanticResults.length} of ${semanticData?.results.length ?? 0} semantic matches`
-                  : `${filtered.length} of ${data.length} transactions`}
-              </span>
-            )}
+                  : `${filtered.length} of ${data.length} transactions`)}
+            </span>
           </div>
-          <button
-            onClick={openImporter}
-            className="bg-green-700 hover:bg-green-600 text-white text-sm font-medium px-3 py-2 rounded-lg transition-colors cursor-pointer border-none"
-          >
-            Import statement
-          </button>
+          {/* The tooltip sits on a wrapper: some browsers show no title on a disabled button. */}
+          <span title={importButton.title}>
+            <button
+              onClick={openImporter}
+              disabled={importButton.disabled}
+              aria-label={importButton.title ? `${importButton.label}. ${importButton.title}` : undefined}
+              className="bg-green-700 hover:bg-green-600 disabled:bg-surface-raised disabled:text-text-muted disabled:cursor-not-allowed text-white text-sm font-medium px-3 py-2 rounded-lg transition-colors cursor-pointer border-none"
+            >
+              {importButton.label}
+            </button>
+          </span>
         </div>
 
-        <form key={filterForm.formKey} className="flex gap-3" aria-label="Filter transactions" {...filterForm.formProps}>
+        <form key={filterForm.formKey} className="flex flex-wrap gap-2 sm:gap-3" aria-label="Filter transactions" {...filterForm.formProps}>
           <input
             type="text"
             name="search"
             placeholder="Search by merchant or description..."
             value={shownFilters.search}
             onChange={(e) => editFilter({ search: e.target.value }, () => setSearch(e.target.value))}
-            className="flex-1 bg-surface-raised border border-border rounded-md px-3 py-2 text-sm text-text placeholder:text-text-muted focus:outline-none focus:border-green"
+            className="flex-1 max-sm:basis-full min-w-[10rem] bg-surface-raised border border-border rounded-md px-3 py-2 text-sm text-text placeholder:text-text-muted focus:outline-none focus:border-green"
             {...filterForm.field('search')}
           />
           <select
             name="category_id"
             value={categoryIdFor(shownFilters.category)}
             onChange={(e) => {
-              const name = categoryRows?.find((c) => String(c.id) === e.target.value)?.name ?? '';
+              const name = e.target.value === '' ? '' : categoryNameFor(e.target.value);
               editFilter({ category: name }, () => setCategoryFilter(name));
             }}
-            className="bg-surface-raised border border-border rounded-md px-3 py-2 text-sm text-text focus:outline-none focus:border-green"
+            className="max-sm:basis-full max-sm:min-w-0 bg-surface-raised border border-border rounded-md px-3 py-2 text-sm text-text focus:outline-none focus:border-green"
             {...filterForm.field('category_id')}
           >
             <option value="">All Categories</option>
@@ -543,7 +649,7 @@ export function TransactionsTab() {
             aria-label="From date"
             value={shownFilters.start}
             onChange={(e) => e.target.value && editFilter({ start: e.target.value }, () => setDateRange({ ...dateRange, startDate: e.target.value }))}
-            className="bg-surface-raised border border-border rounded-md px-2 py-2 text-sm text-text focus:outline-none focus:border-green"
+            className="max-sm:flex-1 max-sm:min-w-0 bg-surface-raised border border-border rounded-md px-2 py-2 text-sm text-text focus:outline-none focus:border-green"
             {...filterForm.field('start')}
           />
           <input
@@ -552,7 +658,7 @@ export function TransactionsTab() {
             aria-label="To date"
             value={shownFilters.end}
             onChange={(e) => e.target.value && editFilter({ end: e.target.value }, () => setDateRange({ ...dateRange, endDate: e.target.value }))}
-            className="bg-surface-raised border border-border rounded-md px-2 py-2 text-sm text-text focus:outline-none focus:border-green"
+            className="max-sm:flex-1 max-sm:min-w-0 bg-surface-raised border border-border rounded-md px-2 py-2 text-sm text-text focus:outline-none focus:border-green"
             {...filterForm.field('end')}
           />
           <button
@@ -580,11 +686,18 @@ export function TransactionsTab() {
         )}
 
         {banner && (
-          <div className="flex items-center justify-between border border-green-700/50 bg-green-900/30 text-text rounded-md px-3 py-2 text-sm">
-            <span className="break-words">{banner}</span>
+          <div
+            role="status"
+            data-testid="import-banner"
+            data-tone={banner.tone}
+            className={`flex items-center justify-between border text-text rounded-md px-3 py-2 text-sm ${
+              banner.tone === 'success' ? 'border-green-700/50 bg-green-900/30' : 'border-amber-500/40 bg-amber-500/10'
+            }`}
+          >
+            <span className="min-w-0 break-words">{banner.message}</span>
             <button
-              onClick={() => setBanner('')}
-              className="text-text-muted hover:text-text bg-transparent border-none text-base cursor-pointer ml-3 shrink-0"
+              onClick={() => setBanner(null)}
+              className="text-text-muted hover:text-text bg-transparent border-none text-base cursor-pointer ml-3 shrink-0 min-w-6 min-h-6"
               aria-label="Dismiss"
             >
               &times;
@@ -612,8 +725,13 @@ export function TransactionsTab() {
         )}
       </div>
 
+      {/* Announces an inline edit (#204). Always mounted and outside the table, which a save's refetch replaces. */}
+      <div role="status" aria-live="polite" className="sr-only" data-testid="row-saved-status">
+        {savedAnnouncement(savedCell)}
+      </div>
+
       {/* Scrollable table area */}
-      <div className="flex-1 overflow-y-auto px-6 py-4 min-h-0">
+      <div className="flex-1 overflow-y-auto px-3 sm:px-6 py-4 min-h-0">
         {loading && (
           <div className="bg-surface-raised border border-border rounded-lg p-4">
             <div className="h-[300px] animate-pulse bg-border-muted rounded" />
@@ -650,7 +768,7 @@ export function TransactionsTab() {
                   semantic
                 </span>
               </div>
-              <div className="bg-surface-raised border border-border rounded-lg overflow-hidden">
+              <div className="bg-surface-raised border border-border rounded-lg overflow-x-auto">
                 <table className="w-full text-sm">
                   <TxTableHead entities={entities} />
                   <tbody>
@@ -659,7 +777,10 @@ export function TransactionsTab() {
                         key={tx.id}
                         tx={tx}
                         entities={entities}
-                        onUpdate={handleEntityUpdate}
+                        accounts={accounts}
+                        editing={editing}
+                        savedCell={savedCell?.txId === tx.id ? savedCell : null}
+                        onSaved={handleRowSaved}
                         score={tx.score}
                         highlighted={tx.id === highlightedId}
                       />
@@ -689,22 +810,30 @@ export function TransactionsTab() {
                 dropStatement(e.dataTransfer.files);
               }}
               onClick={openImporter}
-              className={`rounded-lg border-2 border-dashed p-10 text-center cursor-pointer transition-colors ${
-                zoneDragOver ? 'border-green bg-green/10' : 'border-border bg-surface-raised hover:border-green'
+              className={`rounded-lg border-2 border-dashed p-10 text-center transition-colors ${
+                importButton.disabled
+                  ? 'border-border bg-surface-raised'
+                  : zoneDragOver ? 'border-green bg-green/10 cursor-pointer' : 'border-border bg-surface-raised hover:border-green cursor-pointer'
               }`}
             >
               <div className="text-3xl mb-2">📥</div>
-              <p className="text-sm text-text">Drop a bank statement here</p>
-              <p className="text-xs text-text-muted mt-1">
-                CSV, OFX, or QIF — or click to browse. Preview the parse before anything is imported.
-              </p>
+              {importButton.disabled ? (
+                <p className="text-sm text-text">{importButton.title}</p>
+              ) : (
+                <>
+                  <p className="text-sm text-text">Drop a bank statement here</p>
+                  <p className="text-xs text-text-muted mt-1">
+                    CSV, OFX, or QIF — or click to browse. Preview the parse before anything is imported.
+                  </p>
+                </>
+              )}
               <p className="text-xs text-text-muted mt-4">No transactions found.</p>
             </div>
           )
         )}
 
         {!loading && !error && !semanticActive && filtered.length > 0 && (
-          <div className="bg-surface-raised border border-border rounded-lg overflow-hidden">
+          <div className="bg-surface-raised border border-border rounded-lg overflow-x-auto">
             <table className="w-full text-sm">
               <TxTableHead entities={entities} />
               <tbody>
@@ -713,7 +842,10 @@ export function TransactionsTab() {
                     key={tx.id}
                     tx={tx}
                     entities={entities}
-                    onUpdate={handleEntityUpdate}
+                    accounts={accounts}
+                    editing={editing}
+                    savedCell={savedCell?.txId === tx.id ? savedCell : null}
+                    onSaved={handleRowSaved}
                     highlighted={tx.id === highlightId || tx.id === highlightedId}
                   />
                 ))}
